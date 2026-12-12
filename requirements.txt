@@ -1,0 +1,5 @@
+humanmovemouse>=1.2.0
+mcp>=2.3.0
+mss>=10.0.0
+pillow>=10.0.0
+python-xlib>=0.33

@@ -1,0 +1,13 @@
+[project]
+name = "human-computer-use"
+version = "2.0.0"
+description = "High-speed human-trajectory Linux X11 Computer Use MCP server powered by HumanMoveMouse"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "humanmovemouse>=1.2.0",
+    "mcp>=2.3.0",
+    "mss>=10.0.0",
+    "pillow>=10.0.0",
+    "python-xlib>=0.33",
+]
