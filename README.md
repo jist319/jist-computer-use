@@ -45,8 +45,11 @@ HumanComputerUse/
 │   ├── batch.py                # run_batch 多步批量执行引擎
 │   └── mcp_server.py           # MCP 工具注册与遥测包装
 ├── scripts/
-│   ├── doctor.py               # X11 显示、系统依赖、轨迹生成与截图速度自检工具
-│   └── log_report.py           # actions.jsonl 耗时拆解（本地执行 vs 大模型思考）报表工具
+│   ├── doctor.py               # X11 显示、系统依赖、JEV Key、轨迹与截图速度自检工具
+│   ├── install_customizations.py # 一键将全局提速 Rule 与 Skill 软链接挂载到 ~/.gemini/config/
+│   ├── log_report.py           # actions.jsonl 耗时拆解（本地执行 vs JEV vs 大模型思考）报表工具
+│   └── test_jev_vision.py      # 当前桌面 JEV 视觉定位毫秒测速与绿框预览生成工具
+├── customizations/             # 跨项目生效的 Antigravity 全局提速 Rule 与 Skill 备份源码
 ├── tests/                      # pytest 单元测试套件
 └── logs/                       # 运行时日志输出目录（已被 .gitignore 忽略）
 ```
@@ -91,6 +94,12 @@ uv pip install --python .venv/bin/python pytest
 ```
 
 修改代码或配置后，在 Antigravity 界面打开 **Additional Options (`...`) > MCP Servers** 刷新连接即可生效。
+
+同时可一键挂载跨项目全局提速规则与技能（软链接至 `~/.gemini/config/`，让其他所有项目自动优先调用 `run_smart_flow`）：
+
+```bash
+.venv/bin/python scripts/install_customizations.py
+```
 
 ---
 
