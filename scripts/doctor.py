@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Environment & performance self-check for human-computer-use (does not move the cursor)."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from human_computer_use import __version__
+from human_computer_use.config import SETTINGS
+from human_computer_use.mcp_server import collect_environment_diagnostics
+from human_computer_use.x11_driver import capture_raw_jpeg_bytes, get_controller
+
+
+def main() -> int:
+    print(f"=== human-computer-use v{__version__} Environment Doctor ===\n")
+    diag = collect_environment_diagnostics()
+
+    ok = True
+    x11 = diag["x11"]
+    if x11.get("connected"):
+        print(
+            f"[OK] X11 Display      : DISPLAY={x11.get('display')} "
+            f"({x11['desktop_width']}x{x11['desktop_height']}, "
+            f"cursor=({x11['cursor']['x']}, {x11['cursor']['y']}))"
+        )
+    else:
+        ok = False
+        print(f"[FAIL] X11 Display    : DISPLAY={x11.get('display')} -> {x11.get('error')}")
+
+    # Benchmark HumanMoveMouse PCA+GMM trajectory generation (pure math, no XTEST emission)
+    t0 = time.perf_counter()
+    ctrl = get_controller(num_points=45)
+    xy, dt = ctrl._generate_trajectory((100.0, 100.0), (1400.0, 900.0), seed=42)
+    traj_ms = (time.perf_counter() - t0) * 1000
+    print(f"[OK] HumanMoveMouse   : {len(xy)} trajectory points generated in {traj_ms:.2f} ms")
+
+    # Benchmark mss screenshot capture (if X11 connected)
+    if x11.get("connected"):
+        t1 = time.perf_counter()
+        jpeg = capture_raw_jpeg_bytes(max_width=1280, max_height=800, quality=68)
+        shot_ms = (time.perf_counter() - t1) * 1000
+        print(
+            f"[OK] Screen Capture   : 1280x800 JPEG ({len(jpeg) / 1024:.1f} KB) captured in {shot_ms:.1f} ms"
+        )
+
+    # Check required system binaries
+    required_bins = ("xdotool", "wmctrl", "xclip")
+    optional_bins = ("xprop", "google-chrome")
+    for b in required_bins:
+        p = diag["binaries"].get(b)
+        if p:
+            print(f"[OK] Binary {b:<10}: {p}")
+        else:
+            ok = False
+            print(f"[FAIL] Binary {b:<8}: MISSING (install via: sudo apt install -y {b})")
+
+    for b in optional_bins:
+        p = diag["binaries"].get(b)
+        status = "[OK]" if p else "[WARN]"
+        print(f"{status} Binary {b:<9}: {p or 'not found'}")
+
+    # Check TypeSafe JEV configuration
+    jev = diag.get("jev") or {}
+    if jev.get("api_key_configured"):
+        print(
+            f"[OK] TypeSafe JEV     : key={jev['api_key_preview']} "
+            f"(model={jev['model']}, url={jev['base_url']})"
+        )
+    else:
+        print(
+            f"[WARN] TypeSafe JEV   : TYPESAFE_API_KEY not set yet in {jev.get('env_file')} "
+            "(needed for jev_inspect / run_smart_flow)"
+        )
+
+    # Check log directory & files
+    SETTINGS.log_dir.mkdir(parents=True, exist_ok=True)
+    writable = os.access(SETTINGS.log_dir, os.W_OK)
+    if writable:
+        print(f"[OK] Log Directory    : {SETTINGS.log_dir}")
+        print(f"     - Runtime Log    : {SETTINGS.server_log_path}")
+        print(f"     - Action JSONL   : {SETTINGS.action_log_path}")
+        print(f"     - Error Shots    : {SETTINGS.error_shots_dir}")
+    else:
+        ok = False
+        print(f"[FAIL] Log Directory  : Not writable ({SETTINGS.log_dir})")
+
+    # Check Antigravity global mcp_config.json registration
+    mcp_cfg_path = Path.home() / ".gemini" / "config" / "mcp_config.json"
+    if mcp_cfg_path.is_file():
+        try:
+            cfg = json.loads(mcp_cfg_path.read_text(encoding="utf-8"))
+            entry = (cfg.get("mcpServers") or {}).get("human-computer-use") or {}
+            expected_server = str(PROJECT_ROOT / "server.py")
+            actual_args = entry.get("args") or []
+            if expected_server in actual_args:
+                print(f"[OK] MCP Registration : {mcp_cfg_path} -> {expected_server}")
+            else:
+                print(
+                    f"[WARN] MCP Registration: {mcp_cfg_path} points to {actual_args} "
+                    f"(expected {expected_server})"
+                )
+        except Exception as exc:
+            print(f"[WARN] MCP Registration: Could not parse {mcp_cfg_path} ({exc})")
+
+    print("\nOverall Status:", "READY" if ok else "ISSUES DETECTED")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

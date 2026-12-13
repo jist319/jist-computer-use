@@ -1,0 +1,39 @@
+# HumanComputerUse Roadmap
+
+## Completed Milestones
+
+### v2.3.0 — Deep Human Kinematics & Physiological Timing (`human_kinematics.py`)
+- **2D Truncated-Gaussian Box Landing**: Eliminated exact geometric-center pixel hits inside JEV & `SiteMemory` bounding boxes (with natural left-of-center targeting on wide horizontal input bars).
+- **Staggered Native X11 `XTEST` Shortcut Chords**: Replaced `0ms` instantaneous `xdotool` chords (`Ctrl+V`, `Ctrl+A`, `Ctrl+L`, `Ctrl+1..9`) with physical staggered modifier lead-in, key dwell, and trailing modifier release over `XTEST`.
+- **Log-Normal Physiological Timing**: Upgraded aim settle, button press dwell, `#hashtag` popup waits, and inter-step visual saccade pauses to right-skewed log-normal distributions.
+- **Multi-Stroke Inertial Wheel Scrolling**: Added finger-flick acceleration, frictional tail damping, and multi-stroke finger-lift pauses for long scrolls.
+
+### v2.2.0 — TypeSafe JEV (`jev-1.14.0`) Zero-CDP Vision Closed-Loop Engine
+- Integrated TypeSafe JEV (`POST https://api.typesafe.ai/v1/systemone`, `jev-1.14.0`) directly inside `human_computer_use/jev_client.py` over pure X11 screenshots (zero Chrome extension, zero `chrome.debugger` CDP).
+- Implemented `noul + box` parallel multi-target localization, `[280..1568]` auto-resize/padding compliance, Pass-2 native `2560x1600` crop zoom refinement for small UI targets, automatic CAPTCHA/login-wall detection, and `SiteMemoryStore` (`logs/site_memory.json`).
+- Built `human_computer_use/smart_flow.py` (`run_smart_flow` & `jev_inspect` MCP tools) enabling single-turn System-2 semantic dispatch + local System-1 JEV + `HumanMoveMouse` execution (including single-screenshot multi-field form batching and final-publish guardrails).
+- Added `scripts/test_jev_vision.py` live visual benchmark with bounding-box preview generation.
+
+### v2.0.0 — High-Speed X11 XTEST & Batch Engine
+- Replaced per-step `PyAutoGUI` blocking calls with direct `python-xlib` (`XTEST`) monotonic clock pacing over `HumanMoveMouse` (`PCA + GMM`), reducing cross-screen human strokes to `0.20s~0.42s`.
+- Added `run_batch` single-turn macro execution, `select_file_dialog` (`Ctrl+L` 1-second GTK file selection), `open_chrome_tabs` / `switch_chrome_tab`, `add_hashtags`, and `1280x800` smart coordinate scaling.
+
+### v2.1.0 — Modular Engineering, Dual Logging & Safety Hardening
+- Refactored monolithic `server.py` into modular `human_computer_use/` package (`config`, `logger`, `x11_driver`, `desktop_ops`, `batch`, `mcp_server`).
+- Added dual rotating logging (`logs/server.log` + structured `logs/actions.jsonl`) tracking `idle_gap_ms` (LLM vision/thinking gap vs. local X11 execution ms) and automatic failure snapshots (`logs/error_shots/`).
+- Hardened `select_file_dialog` against sending `Ctrl+L` when no dialog opened (preventing Chrome URL-bar overwrite) and added X11 Display auto-reconnect + `"drag"` support in `run_batch`.
+- Added `get_diagnostics` MCP tool, `scripts/doctor.py`, `scripts/log_report.py`, `AGENTS.md`, and `tests/` unit test suite.
+
+---
+
+## Next Milestone (v2.2.0) — Reducing 5-Platform Video Publishing from ~1 Hour to ~2 Minutes
+
+`logs/actions.jsonl` telemetry (`idle_gap_ms`) targets the primary remaining bottleneck: **70–80 sequential multimodal LLM vision reasoning turns (`20–45s` per screenshot)**.
+
+Two candidate acceleration tracks (can be implemented independently or combined):
+
+1. **Track B (Zero-CDP Deterministic Platform Workflows in `human_computer_use`)**:
+   - Record successful coordinate & action traces from `logs/actions.jsonl` on fixed `2560x1600` maximized Chrome for each creator studio (Douyin, Xiaohongshu, Bilibili, WeChat Channels, Kuaishou).
+   - Add configurable platform workflow presets (`workflows/*.json`) executed locally in one MCP call (`prepare_platform_uploads`): parallel tab open -> 1s video attach -> title/body/`#hashtags` fill -> single final verification screenshot, leaving the final "Publish" click to the user.
+2. **Track A (Fast Element-Level System-One Decision Loop via TypeSafe JEV)**:
+   - Evaluate pairing [`legostin/jev-mcp`](https://github.com/legostin/jev-mcp) (`100–300ms` per UI decision with Site Memory) for dynamic popups/layout shifts where `chrome.debugger` attachment is acceptable.

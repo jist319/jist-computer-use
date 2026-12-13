@@ -1,0 +1,675 @@
+"""Closed-loop System-1 JEV vision + HumanMoveMouse execution engine.
+
+Architecture:
+- Antigravity's main LLM (System 2) dispatches a high-level semantic step list ONCE.
+- `execute_smart_flow` runs locally in Python: captures X11 frames in RAM, queries
+  TypeSafe JEV (`/v1/systemone`) in ~200-500ms (batching consecutive static-form fields
+  into a single JEV call!), drives `HumanMoveMouse` physical trajectories, and halts
+  immediately on CAPTCHA/login walls, low confidence, or physical (0,0) fail-safe.
+"""
+
+from __future__ import annotations
+
+import random
+import re
+import time
+from typing import Any
+
+from .config import SETTINGS
+from .desktop_ops import (
+    activate_window_impl,
+    add_hashtags_impl,
+    open_chrome_tabs_impl,
+    press_key_impl,
+    select_file_dialog_impl,
+    switch_chrome_tab_impl,
+    type_text_impl,
+)
+from .human_kinematics import (
+    aim_settle_delay_s,
+    jitter_target_point,
+    lognormal_delay_s,
+    saccade_step_pause_s,
+    sample_box_landing_point,
+)
+from .jev_client import JEV_CLIENT, SITE_MEMORY, JevClient, SiteMemoryStore, capture_native_pil
+from .logger import TELEMETRY, TelemetryLogger
+from .x11_driver import (
+    CoordinateSpace,
+    FailSafeTriggeredError,
+    capture_raw_jpeg_bytes,
+    resolve_xy,
+    xlib_button_click,
+    xlib_drag,
+    xlib_glide,
+    xlib_scroll,
+)
+
+_SUBMIT_GUARD_PATTERN = re.compile(
+    r"(立即发布|确认发布|发布作品|发布视频|确认支付|立即支付|永久删除|publish\s*now|confirm\s*payment)",
+    re.IGNORECASE,
+)
+
+
+def _is_guarded_submit_target(target_desc: str) -> bool:
+    return bool(_SUBMIT_GUARD_PATTERN.search(target_desc))
+
+
+def _can_batch_on_same_screen(step: dict[str, Any]) -> bool:
+    """Consecutive form-fill steps that don't open dialogs or navigate can share 1 JEV screenshot."""
+    act = str(step.get("action", "")).strip()
+    if not step.get("same_screen", act == "locate_and_fill"):
+        return False
+    if act == "locate_and_fill":
+        return not bool(step.get("press_enter", False))
+    if act == "locate_and_click":
+        return not bool(step.get("then_select_file")) and bool(step.get("same_screen", False))
+    return False
+
+
+def _resolve_target_xy_with_memory(
+    t_res: dict[str, Any],
+    *,
+    site: str | None,
+    target_id: str,
+    description: str,
+    desktop_w: int,
+    desktop_h: int,
+    min_visible_prob: float,
+    min_confidence: float,
+    site_memory: SiteMemoryStore,
+) -> tuple[dict[str, int] | None, str]:
+    """Return (center_xy, source_tag) or (None, failure_reason)."""
+    vis_prob = float(t_res.get("visible_prob", 0.0))
+    conf = float(t_res.get("confidence", 0.0))
+
+    if vis_prob < min_visible_prob:
+        return None, f"Target not visible (`{description}` visible_prob={vis_prob:.2f} < {min_visible_prob:.2f})"
+
+    if conf >= min_confidence:
+        pbox = t_res.get("pixel_box")
+        if site and target_id and pbox:
+            site_memory.remember(
+                site=site,
+                target_id=target_id,
+                description=description,
+                desktop_w=desktop_w,
+                desktop_h=desktop_h,
+                center=t_res["center"],
+                pixel_box=pbox,
+                confidence=conf,
+            )
+        landing = (
+            sample_box_landing_point(pbox, desktop_w, desktop_h)
+            if pbox
+            else t_res["center"]
+        )
+        return landing, ("jev_zoom_refined_gauss" if t_res.get("refined_zoom") else "jev_box_gauss")
+
+    if site and target_id:
+        cached = site_memory.lookup(site, target_id, desktop_w, desktop_h)
+        if cached:
+            if cached.get("pixel_box"):
+                return (
+                    sample_box_landing_point(cached["pixel_box"], desktop_w, desktop_h),
+                    "site_memory_gauss",
+                )
+            if cached.get("center"):
+                cx, cy = jitter_target_point(
+                    cached["center"]["x"], cached["center"]["y"], desktop_w, desktop_h
+                )
+                return {"x": cx, "y": cy}, "site_memory_jitter"
+
+    return (
+        None,
+        f"Low box confidence for `{description}` (confidence={conf:.2f} < {min_confidence:.2f})",
+    )
+
+
+def _actuate_located_step(
+    step: dict[str, Any],
+    center: dict[str, int],
+    source_tag: str,
+    speed_factor: float,
+) -> dict[str, Any]:
+    act = str(step.get("action", "")).strip()
+    step_speed = float(step.get("speed_factor", speed_factor))
+
+    glide = xlib_glide(center["x"], center["y"], speed_factor=step_speed)
+    time.sleep(aim_settle_delay_s())
+    xlib_button_click(
+        button=str(step.get("button", "left")),
+        clicks=int(step.get("clicks", 1)),
+    )
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "action": act,
+        "target": step.get("target"),
+        "clicked_at": glide["to"],
+        "coord_source": source_tag,
+    }
+
+    if act == "locate_and_click":
+        file_to_pick = step.get("then_select_file")
+        if file_to_pick:
+            base_delay = max(150, min(4000, int(step.get("dialog_delay_ms", 550))))
+            time.sleep(lognormal_delay_s(float(base_delay), sigma=0.18))
+            pick_res = select_file_dialog_impl(
+                file_path=str(file_to_pick),
+                wait_for_dialog_ms=int(step.get("wait_for_dialog_ms", 3000)),
+            )
+            out["file_dialog"] = pick_res
+            if not pick_res.get("ok", False):
+                out["ok"] = False
+                out["error"] = pick_res.get("error")
+        return out
+
+    if act == "locate_and_fill":
+        time.sleep(lognormal_delay_s(88.0, sigma=0.26, min_ms=48.0, max_ms=160.0))
+        text = str(step.get("text", ""))
+        clear_first = bool(step.get("clear_first", True))
+        press_enter = bool(step.get("press_enter", False))
+        if text or clear_first:
+            fill_res = type_text_impl(
+                text=text,
+                method=step.get("method", "paste"),
+                clear_first=clear_first,
+                press_enter=press_enter,
+            )
+            out["typed_length"] = fill_res["length"]
+        tags = step.get("hashtags") or []
+        if tags:
+            time.sleep(lognormal_delay_s(95.0, sigma=0.26, min_ms=52.0, max_ms=170.0))
+            tag_res = add_hashtags_impl(
+                tags=list(tags),
+                confirm_key=step.get("confirm_key", "Return"),
+                wait_ms=int(step.get("hashtag_wait_ms", 420)),
+            )
+            out["added_hashtags"] = tag_res["added"]
+        return out
+
+    return out
+
+
+def execute_smart_flow(
+    steps: list[dict[str, Any]],
+    *,
+    site: str | None = None,
+    coordinate_space: CoordinateSpace = "auto",
+    speed_factor: float = SETTINGS.default_speed_factor,
+    min_visible_prob: float | None = None,
+    min_box_confidence: float | None = None,
+    allow_final_submit: bool = False,
+    call_seq: int | None = None,
+    jev_client: JevClient = JEV_CLIENT,
+    site_memory: SiteMemoryStore = SITE_MEMORY,
+    telemetry: TelemetryLogger = TELEMETRY,
+    frame_provider=capture_native_pil,
+) -> dict[str, Any]:
+    """Execute a hybrid semantic (JEV) + physical (`HumanMoveMouse`) UI workflow locally."""
+    vis_thresh = (
+        min_visible_prob if min_visible_prob is not None else SETTINGS.jev_min_visible_prob
+    )
+    conf_thresh = (
+        min_box_confidence if min_box_confidence is not None else SETTINGS.jev_min_box_confidence
+    )
+
+    results: list[dict[str, Any]] = []
+    t_flow = time.perf_counter()
+    total_jev_calls = 0
+    total_jev_ms = 0
+    idx = 0
+    n_steps = len(steps)
+
+    while idx < n_steps:
+        step = steps[idx]
+        act = str(step.get("action", "")).strip()
+        step_site = step.get("site") or site
+        step_speed = float(step.get("speed_factor", speed_factor))
+        step_space: CoordinateSpace = step.get("coordinate_space", coordinate_space)
+        t_step = time.perf_counter()
+
+        try:
+            # 1) Safety check against accidental final "Publish" / "Pay" click
+            if act in ("locate_and_click", "locate_and_fill") and not allow_final_submit:
+                target_str = str(step.get("target", ""))
+                if _is_guarded_submit_target(target_str):
+                    r = {
+                        "ok": False,
+                        "action": act,
+                        "halted_reason": "final_submit_guarded",
+                        "error": (
+                            f"Stopped before final submit/publish target `{target_str}` "
+                            "(allow_final_submit=False). Ready for human confirmation."
+                        ),
+                    }
+                    results.append({**r, "step_index": idx, "duration_ms": 0})
+                    return {
+                        "ok": False,
+                        "halted_reason": "final_submit_guarded",
+                        "completed_steps": idx,
+                        "total_steps": n_steps,
+                        "jev_calls": total_jev_calls,
+                        "jev_total_ms": total_jev_ms,
+                        "total_duration_ms": round((time.perf_counter() - t_flow) * 1000),
+                        "error": r["error"],
+                        "results": results,
+                    }
+
+            # 2) Multi-field single-screenshot JEV batching for consecutive static-form steps
+            if _can_batch_on_same_screen(step):
+                group_indices = [idx]
+                j = idx + 1
+                while j < n_steps and _can_batch_on_same_screen(steps[j]):
+                    if not allow_final_submit and _is_guarded_submit_target(
+                        str(steps[j].get("target", ""))
+                    ):
+                        break
+                    group_indices.append(j)
+                    j += 1
+
+                if len(group_indices) > 1:
+                    frame = frame_provider()
+                    dw, dh = frame.size
+                    batch_targets = [
+                        {
+                            "id": f"grp_{k}",
+                            "description": str(steps[g_i].get("target", "")),
+                        }
+                        for k, g_i in enumerate(group_indices)
+                    ]
+                    insp = jev_client.inspect_desktop_frame(
+                        frame,
+                        targets=batch_targets,
+                        min_visible_prob=vis_thresh,
+                        min_box_confidence=conf_thresh,
+                    )
+                    total_jev_calls += 1
+                    total_jev_ms += int(insp.get("jev_latency_ms", 0))
+
+                    if insp["safety"]["blocked"]:
+                        err = (
+                            "Halted: JEV detected a CAPTCHA, slider verification, or login wall "
+                            f"(prob={insp['safety']['captcha_or_login_wall_prob']}). Please complete manually."
+                        )
+                        return {
+                            "ok": False,
+                            "halted_reason": "safety_verification_required",
+                            "completed_steps": idx,
+                            "total_steps": n_steps,
+                            "jev_calls": total_jev_calls,
+                            "jev_total_ms": total_jev_ms,
+                            "total_duration_ms": round((time.perf_counter() - t_flow) * 1000),
+                            "error": err,
+                            "results": results,
+                        }
+
+                    for k, g_i in enumerate(group_indices):
+                        g_step = steps[g_i]
+                        t_g = time.perf_counter()
+                        t_desc = str(g_step.get("target", ""))
+                        t_mem_id = str(g_step.get("target_id") or t_desc)
+                        t_res = insp["targets"][f"grp_{k}"]
+
+                        center, src_tag = _resolve_target_xy_with_memory(
+                            t_res,
+                            site=g_step.get("site") or site,
+                            target_id=t_mem_id,
+                            description=t_desc,
+                            desktop_w=dw,
+                            desktop_h=dh,
+                            min_visible_prob=vis_thresh,
+                            min_confidence=conf_thresh,
+                            site_memory=site_memory,
+                        )
+                        if center is None:
+                            err_shot = telemetry.save_error_snapshot(
+                                capture_raw_jpeg_bytes, label=f"smart_step{g_i}"
+                            )
+                            fail_r = {
+                                "ok": False,
+                                "step_index": g_i,
+                                "action": g_step.get("action"),
+                                "error": src_tag,
+                                "jev_target": t_res,
+                                "duration_ms": round((time.perf_counter() - t_g) * 1000),
+                            }
+                            if err_shot:
+                                fail_r["error_screenshot"] = err_shot
+                            results.append(fail_r)
+                            return {
+                                "ok": False,
+                                "halted_reason": "low_confidence_or_not_visible",
+                                "completed_steps": g_i,
+                                "total_steps": n_steps,
+                                "jev_calls": total_jev_calls,
+                                "jev_total_ms": total_jev_ms,
+                                "total_duration_ms": round((time.perf_counter() - t_flow) * 1000),
+                                "error": src_tag,
+                                "results": results,
+                            }
+
+                        act_res = _actuate_located_step(g_step, center, src_tag, speed_factor)
+                        act_res["step_index"] = g_i
+                        act_res["batched_jev"] = True
+                        act_res["duration_ms"] = round((time.perf_counter() - t_g) * 1000)
+                        telemetry.record_event(
+                            event="smart_step",
+                            tool=f"run_smart_flow[{g_i}]:{g_step.get('action')}",
+                            ok=bool(act_res.get("ok", True)),
+                            duration_ms=act_res["duration_ms"],
+                            params=g_step,
+                            result=act_res,
+                            error=act_res.get("error"),
+                            call_seq=call_seq,
+                        )
+                        results.append(act_res)
+                        time.sleep(saccade_step_pause_s())
+
+                    idx = group_indices[-1] + 1
+                    continue
+
+            # 3) Individual semantic or deterministic step execution
+            if act == "dismiss_popup":
+                target_desc = str(
+                    step.get(
+                        "target",
+                        "遮挡当前网页的弹窗关闭按钮(×)或我知道了/跳过/稍后提示按钮",
+                    )
+                )
+                frame = frame_provider()
+                dw, dh = frame.size
+                insp = jev_client.inspect_desktop_frame(
+                    frame,
+                    targets=[{"id": "popup_btn", "description": target_desc}],
+                    min_visible_prob=float(step.get("min_visible_prob", 0.60)),
+                    min_box_confidence=conf_thresh,
+                )
+                total_jev_calls += 1
+                total_jev_ms += int(insp.get("jev_latency_ms", 0))
+
+                if insp["safety"]["blocked"]:
+                    r = {
+                        "ok": False,
+                        "action": act,
+                        "halted_reason": "safety_verification_required",
+                        "error": (
+                            "Halted: CAPTCHA or login wall detected "
+                            f"(prob={insp['safety']['captcha_or_login_wall_prob']})."
+                        ),
+                    }
+                else:
+                    p_info = insp["targets"]["popup_btn"]
+                    if p_info["actionable"]:
+                        landing = (
+                            sample_box_landing_point(p_info["pixel_box"], dw, dh)
+                            if p_info.get("pixel_box")
+                            else p_info["center"]
+                        )
+                        g = xlib_glide(
+                            landing["x"],
+                            landing["y"],
+                            speed_factor=step_speed,
+                        )
+                        time.sleep(aim_settle_delay_s())
+                        xlib_button_click("left", 1)
+                        settle = max(100, min(3000, int(step.get("settle_ms", 350))))
+                        time.sleep(settle / 1000.0)
+                        r = {
+                            "ok": True,
+                            "action": act,
+                            "dismissed": True,
+                            "clicked_at": g["to"],
+                            "confidence": p_info["confidence"],
+                        }
+                    else:
+                        r = {
+                            "ok": True,
+                            "action": act,
+                            "dismissed": False,
+                            "visible_prob": p_info["visible_prob"],
+                        }
+
+            elif act == "wait_until":
+                condition = str(step["condition"])
+                timeout_ms = max(500, min(60000, int(step.get("timeout_ms", 12000))))
+                poll_ms = max(300, min(5000, int(step.get("poll_ms", 900))))
+                prob_thresh = float(step.get("min_prob", 0.65))
+                deadline = time.monotonic() + (timeout_ms / 1000.0)
+                matched_prob = 0.0
+                satisfied = False
+                safety_blocked = False
+
+                while True:
+                    frame = frame_provider()
+                    insp = jev_client.inspect_desktop_frame(
+                        frame,
+                        checks={"cond": condition},
+                        refine_low_confidence=False,
+                    )
+                    total_jev_calls += 1
+                    total_jev_ms += int(insp.get("jev_latency_ms", 0))
+                    if insp["safety"]["blocked"]:
+                        safety_blocked = True
+                        break
+                    matched_prob = float(insp["checks"].get("cond", 0.0))
+                    if matched_prob >= prob_thresh:
+                        satisfied = True
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(poll_ms / 1000.0)
+
+                if safety_blocked:
+                    r = {
+                        "ok": False,
+                        "action": act,
+                        "halted_reason": "safety_verification_required",
+                        "error": "Halted during wait_until: CAPTCHA or login wall detected.",
+                    }
+                elif satisfied:
+                    r = {
+                        "ok": True,
+                        "action": act,
+                        "condition": condition,
+                        "prob": matched_prob,
+                    }
+                else:
+                    r = {
+                        "ok": False,
+                        "action": act,
+                        "error": (
+                            f"Timed out after {timeout_ms}ms waiting for `{condition}` "
+                            f"(last prob={matched_prob:.2f})"
+                        ),
+                    }
+
+            elif act in ("locate_and_click", "locate_and_fill"):
+                target_desc = str(step["target"])
+                target_mem_id = str(step.get("target_id") or target_desc)
+                frame = frame_provider()
+                dw, dh = frame.size
+                insp = jev_client.inspect_desktop_frame(
+                    frame,
+                    targets=[{"id": "t0", "description": target_desc}],
+                    min_visible_prob=vis_thresh,
+                    min_box_confidence=conf_thresh,
+                )
+                total_jev_calls += 1
+                total_jev_ms += int(insp.get("jev_latency_ms", 0))
+
+                if insp["safety"]["blocked"]:
+                    r = {
+                        "ok": False,
+                        "action": act,
+                        "halted_reason": "safety_verification_required",
+                        "error": (
+                            "Halted: CAPTCHA, slider puzzle, or login wall detected "
+                            f"(prob={insp['safety']['captcha_or_login_wall_prob']})."
+                        ),
+                    }
+                else:
+                    t_res = insp["targets"]["t0"]
+                    center, src_tag = _resolve_target_xy_with_memory(
+                        t_res,
+                        site=step_site,
+                        target_id=target_mem_id,
+                        description=target_desc,
+                        desktop_w=dw,
+                        desktop_h=dh,
+                        min_visible_prob=vis_thresh,
+                        min_confidence=conf_thresh,
+                        site_memory=site_memory,
+                    )
+                    if center is None:
+                        r = {
+                            "ok": False,
+                            "action": act,
+                            "halted_reason": "low_confidence_or_not_visible",
+                            "error": src_tag,
+                            "jev_target": t_res,
+                        }
+                    else:
+                        r = _actuate_located_step(step, center, src_tag, speed_factor)
+                        r["jev_latency_ms"] = insp["jev_latency_ms"]
+                        r["confidence"] = t_res["confidence"]
+
+            elif act == "activate_window":
+                r = activate_window_impl(
+                    window_id=step.get("window_id"),
+                    title=step.get("title"),
+                    wm_class=step.get("wm_class"),
+                )
+            elif act == "open_chrome_tabs":
+                r = open_chrome_tabs_impl(
+                    urls=step.get("urls", []),
+                    activate=bool(step.get("activate", True)),
+                    wait_ms=int(step.get("wait_ms", 1200)),
+                )
+            elif act in ("switch_tab", "switch_chrome_tab"):
+                r = switch_chrome_tab_impl(
+                    tab_index=step.get("tab_index"),
+                    direction=step.get("direction", "next"),
+                )
+            elif act == "move_mouse":
+                tx, ty = resolve_xy(step["x"], step["y"], step_space)
+                g = xlib_glide(tx, ty, speed_factor=step_speed)
+                r = {"ok": True, "action": "move_mouse", **g}
+            elif act == "click":
+                tx, ty = resolve_xy(step["x"], step["y"], step_space)
+                g = xlib_glide(tx, ty, speed_factor=step_speed)
+                time.sleep(aim_settle_delay_s())
+                xlib_button_click(
+                    button=str(step.get("button", "left")),
+                    clicks=int(step.get("clicks", 1)),
+                )
+                r = {"ok": True, "action": "click", "clicked_at": g["to"]}
+            elif act == "drag":
+                sx, sy = resolve_xy(step["start_x"], step["start_y"], step_space)
+                ex, ey = resolve_xy(step["end_x"], step["end_y"], step_space)
+                r = xlib_drag(sx, sy, ex, ey, speed_factor=step_speed)
+            elif act == "scroll":
+                notches = max(1, min(40, int(step.get("notches", 5))))
+                txy = (
+                    resolve_xy(step["x"], step["y"], step_space)
+                    if (step.get("x") is not None and step.get("y") is not None)
+                    else None
+                )
+                r = xlib_scroll(
+                    direction=step.get("direction", "down"),
+                    notches=notches,
+                    target_xy=txy,
+                    speed_factor=step_speed,
+                )
+            elif act == "type_text":
+                r = type_text_impl(
+                    text=str(step.get("text", "")),
+                    method=step.get("method", "paste"),
+                    clear_first=bool(step.get("clear_first", False)),
+                    press_enter=bool(step.get("press_enter", False)),
+                )
+            elif act in ("add_hashtags", "type_tag"):
+                tags = step.get("tags") or ([step["tag"]] if "tag" in step else [])
+                r = add_hashtags_impl(
+                    tags=tags,
+                    confirm_key=step.get("confirm_key", "Return"),
+                    wait_ms=int(step.get("wait_ms", 420)),
+                )
+            elif act == "press_key":
+                r = press_key_impl(str(step["key"]))
+            elif act == "select_file_dialog":
+                r = select_file_dialog_impl(
+                    file_path=str(step["file_path"]),
+                    wait_for_dialog_ms=int(step.get("wait_for_dialog_ms", 2500)),
+                )
+            elif act == "wait":
+                ms = max(10, min(15000, int(step.get("ms", 500))))
+                time.sleep(ms / 1000.0)
+                r = {"ok": True, "action": "wait", "ms": ms}
+            else:
+                r = {"ok": False, "action": act, "error": f"Unknown smart_flow action: {act}"}
+
+        except FailSafeTriggeredError as exc:
+            r = {
+                "ok": False,
+                "action": act,
+                "halted_reason": "physical_failsafe",
+                "error": str(exc),
+            }
+        except Exception as exc:
+            r = {"ok": False, "action": act, "error": str(exc)}
+
+        step_dur_ms = round((time.perf_counter() - t_step) * 1000)
+        r["step_index"] = idx
+        r.setdefault("duration_ms", step_dur_ms)
+        step_ok = bool(r.get("ok", True))
+
+        err_shot: str | None = None
+        if not step_ok:
+            err_shot = telemetry.save_error_snapshot(
+                capture_raw_jpeg_bytes, label=f"smart_step{idx}_{act or 'unknown'}"
+            )
+            if err_shot:
+                r["error_screenshot"] = err_shot
+
+        telemetry.record_event(
+            event="smart_step",
+            tool=f"run_smart_flow[{idx}]:{act or 'unknown'}",
+            ok=step_ok,
+            duration_ms=step_dur_ms,
+            params=step,
+            result=r,
+            error=r.get("error"),
+            call_seq=call_seq,
+            error_screenshot=err_shot,
+        )
+
+        results.append(r)
+        if not step_ok:
+            return {
+                "ok": False,
+                "halted_reason": r.get("halted_reason", "step_failed"),
+                "completed_steps": idx,
+                "total_steps": n_steps,
+                "failed_step_index": idx,
+                "jev_calls": total_jev_calls,
+                "jev_total_ms": total_jev_ms,
+                "total_duration_ms": round((time.perf_counter() - t_flow) * 1000),
+                "error": r.get("error"),
+                "results": results,
+            }
+
+        if idx < n_steps - 1:
+            time.sleep(saccade_step_pause_s())
+        idx += 1
+
+    return {
+        "ok": True,
+        "completed_steps": n_steps,
+        "total_steps": n_steps,
+        "jev_calls": total_jev_calls,
+        "jev_total_ms": total_jev_ms,
+        "total_duration_ms": round((time.perf_counter() - t_flow) * 1000),
+        "results": results,
+    }

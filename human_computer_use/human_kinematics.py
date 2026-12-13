@@ -1,0 +1,289 @@
+"""Human motor kinematics & physiological timing distributions for anti-risk-control realism.
+
+Implements four key behavioral layers:
+1. 2D truncated-Gaussian bounding-box landing (eliminates robotic exact-center pixel hits).
+2. Log-normal physiological micro-timing (aim settle, finger press dwell, visual saccade pauses,
+   and hashtag wait jitter).
+3. Staggered modifier-chord key timing specs (human lead-in hold, key dwell, trailing modifier release).
+4. Multi-stroke inertial & damped scroll-wheel cadence (fast mid-flick + frictional tail + finger lift).
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from typing import Any
+
+_MODIFIER_ALIASES: dict[str, str] = {
+    "ctrl": "Control_L",
+    "control": "Control_L",
+    "control_l": "Control_L",
+    "control_r": "Control_R",
+    "shift": "Shift_L",
+    "shift_l": "Shift_L",
+    "shift_r": "Shift_R",
+    "alt": "Alt_L",
+    "alt_l": "Alt_L",
+    "meta": "Super_L",
+    "super": "Super_L",
+    "win": "Super_L",
+}
+
+_KEY_ALIASES: dict[str, str] = {
+    "enter": "Return",
+    "return": "Return",
+    "esc": "Escape",
+    "escape": "Escape",
+    "backspace": "BackSpace",
+    "bs": "BackSpace",
+    "tab": "Tab",
+    "space": "space",
+    "del": "Delete",
+    "delete": "Delete",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "home": "Home",
+    "end": "End",
+    "pageup": "Prior",
+    "pgup": "Prior",
+    "pagedown": "Next",
+    "pgdn": "Next",
+}
+
+
+def lognormal_delay_s(
+    median_ms: float,
+    sigma: float = 0.30,
+    min_ms: float | None = None,
+    max_ms: float | None = None,
+    rng: random.Random | None = None,
+) -> float:
+    """Sample a right-skewed human physiological latency in seconds."""
+    r = rng or random
+    lo = min_ms if min_ms is not None else (median_ms * 0.52)
+    hi = max_ms if max_ms is not None else (median_ms * 2.15)
+    z = r.gauss(0.0, 1.0)
+    ms = median_ms * math.exp(sigma * z)
+    clamped_ms = max(lo, min(hi, ms))
+    return clamped_ms / 1000.0
+
+
+def aim_settle_delay_s(rng: random.Random | None = None) -> float:
+    """Visual confirmation pause between cursor stopping on target and finger pressing mouse."""
+    return lognormal_delay_s(52.0, sigma=0.32, min_ms=26.0, max_ms=118.0, rng=rng)
+
+
+def button_dwell_delay_s(rng: random.Random | None = None) -> float:
+    """Mouse button press-to-release duration (mousedown -> mouseup)."""
+    return lognormal_delay_s(58.0, sigma=0.28, min_ms=34.0, max_ms=128.0, rng=rng)
+
+
+def multi_click_gap_s(rng: random.Random | None = None) -> float:
+    """Gap between clicks in a double/triple click."""
+    return lognormal_delay_s(82.0, sigma=0.25, min_ms=48.0, max_ms=148.0, rng=rng)
+
+
+def saccade_step_pause_s(rng: random.Random | None = None) -> float:
+    """Natural human eye-saccade / cognitive transition pause between consecutive UI actions."""
+    return lognormal_delay_s(138.0, sigma=0.34, min_ms=72.0, max_ms=295.0, rng=rng)
+
+
+def hashtag_popup_wait_s(base_ms: int = 420, rng: random.Random | None = None) -> float:
+    """Non-uniform human wait for hashtag autocomplete popup before hitting confirm key."""
+    med = float(max(120, min(3000, base_ms)))
+    return lognormal_delay_s(
+        med,
+        sigma=0.22,
+        min_ms=max(100.0, med * 0.74),
+        max_ms=min(3500.0, med * 1.46),
+        rng=rng,
+    )
+
+
+def chord_timing_profile_s(rng: random.Random | None = None) -> dict[str, float]:
+    """Return staggered human finger timings for modifier + key shortcuts (e.g. Ctrl+V)."""
+    return {
+        "modifier_lead_s": lognormal_delay_s(36.0, sigma=0.32, min_ms=18.0, max_ms=82.0, rng=rng),
+        "key_dwell_s": lognormal_delay_s(48.0, sigma=0.28, min_ms=24.0, max_ms=96.0, rng=rng),
+        "modifier_trail_s": lognormal_delay_s(25.0, sigma=0.35, min_ms=10.0, max_ms=65.0, rng=rng),
+    }
+
+
+def sample_box_landing_point(
+    pixel_box: dict[str, int],
+    desktop_w: int,
+    desktop_h: int,
+    rng: random.Random | None = None,
+) -> dict[str, int]:
+    """Sample a 2D truncated-Gaussian human click landing coordinate inside `pixel_box`.
+
+    - Never repeatedly hits the exact geometric center pixel `(w/2, h/2)`.
+    - Slightly favors left-of-center (`42%`) on wide horizontal text input bars, matching
+      real human visual targeting on search/title bars.
+    - Truncates strictly within the safe inner core of the box so clicks never spill outside.
+    """
+    r = rng or random
+    left = int(pixel_box["left"])
+    right = int(pixel_box["right"])
+    top = int(pixel_box["top"])
+    bottom = int(pixel_box["bottom"])
+
+    bw = max(1, right - left)
+    bh = max(1, bottom - top)
+
+    # Wide horizontal input bars (e.g., address bar / title field): humans aim slightly left of center
+    is_wide_input = (bw >= 460) and (bh <= 96)
+    mean_x = left + bw * (0.42 if is_wide_input else 0.50)
+    mean_y = top + bh * 0.50
+
+    sigma_x = bw * 0.11
+    sigma_y = bh * 0.11
+
+    # Inner safe bounds: stay inside central ~44% of box and at least 4px inside edges when large enough
+    margin_x = max(4.0, bw * 0.26) if bw >= 12 else (bw * 0.25)
+    margin_y = max(3.0, bh * 0.26) if bh >= 10 else (bh * 0.25)
+
+    min_x = left + margin_x
+    max_x = right - margin_x
+    if min_x > max_x:
+        min_x = max_x = left + bw * 0.5
+
+    min_y = top + margin_y
+    max_y = bottom - margin_y
+    if min_y > max_y:
+        min_y = max_y = top + bh * 0.5
+
+    raw_x = r.gauss(mean_x, sigma_x)
+    raw_y = r.gauss(mean_y, sigma_y)
+
+    px = round(max(min_x, min(max_x, raw_x)))
+    py = round(max(min_y, min(max_y, raw_y)))
+
+    px = max(3, min(desktop_w - 3, px))
+    py = max(3, min(desktop_h - 3, py))
+    return {"x": px, "y": py}
+
+
+def jitter_target_point(
+    x: int,
+    y: int,
+    desktop_w: int,
+    desktop_h: int,
+    sigma_px: float = 1.4,
+    max_offset_px: int = 3,
+    rng: random.Random | None = None,
+) -> tuple[int, int]:
+    """Apply subtle physiological hand micro-variance (±1~3px) to fixed point clicks."""
+    if sigma_px <= 0 or max_offset_px <= 0:
+        return max(3, min(desktop_w - 3, x)), max(3, min(desktop_h - 3, y))
+    r = rng or random
+    dx = round(max(-max_offset_px, min(max_offset_px, r.gauss(0.0, sigma_px))))
+    dy = round(max(-max_offset_px, min(max_offset_px, r.gauss(0.0, sigma_px))))
+    return (
+        max(3, min(desktop_w - 3, x + dx)),
+        max(3, min(desktop_h - 3, y + dy)),
+    )
+
+
+def parse_key_chord(chord: str) -> tuple[list[str], str] | None:
+    """Parse an xdotool-style key or chord (e.g. 'ctrl+v', 'ctrl+shift+Tab', 'Return')
+    into `(modifier_keysyms, main_keysym)`. Returns None if multi-sequence or unsupported.
+    """
+    cleaned = chord.strip()
+    if not cleaned or " " in cleaned:
+        return None
+
+    parts = [p.strip() for p in cleaned.split("+") if p.strip()]
+    if not parts:
+        return None
+
+    modifiers: list[str] = []
+    for mod_raw in parts[:-1]:
+        mod_sym = _MODIFIER_ALIASES.get(mod_raw.lower())
+        if not mod_sym:
+            return None
+        if mod_sym not in modifiers:
+            modifiers.append(mod_sym)
+
+    raw_key = parts[-1]
+    lower_key = raw_key.lower()
+    if lower_key in _MODIFIER_ALIASES and not modifiers:
+        return [], _MODIFIER_ALIASES[lower_key]
+
+    if lower_key in _KEY_ALIASES:
+        main_sym = _KEY_ALIASES[lower_key]
+    elif len(raw_key) == 1 and raw_key.isalnum():
+        # In X11 chords like ctrl+v / ctrl+a / ctrl+l, lowercase keysym matches physical keycode
+        main_sym = raw_key.lower() if modifiers else raw_key
+    else:
+        main_sym = raw_key
+
+    return modifiers, main_sym
+
+
+def plan_inertial_scroll_strokes(
+    total_notches: int,
+    rng: random.Random | None = None,
+) -> list[dict[str, Any]]:
+    """Plan realistic finger-flick scroll strokes with mid-flick acceleration & tail damping.
+
+    Returns a list of stroke dicts:
+      `{"notches": k, "inter_notch_delays_s": [...], "post_stroke_pause_s": float}`
+    """
+    r = rng or random
+    remaining = max(1, min(60, int(total_notches)))
+    strokes: list[int] = []
+
+    while remaining > 0:
+        if remaining <= 9:
+            strokes.append(remaining)
+            break
+        flick = min(remaining, r.randint(5, 8))
+        # Avoid leaving a tiny orphaned 1-notch stroke at the very end
+        if remaining - flick == 1:
+            flick -= 1
+        strokes.append(flick)
+        remaining -= flick
+
+    plan: list[dict[str, Any]] = []
+    for s_idx, k in enumerate(strokes):
+        delays: list[float] = []
+        for i in range(k - 1):
+            if k <= 2:
+                base_ms = 52.0
+            else:
+                # Normalized progress u in [0.0 .. 1.0]: fast in middle, slower at start & damped tail
+                u = i / max(1, k - 2)
+                if u < 0.25:
+                    base_ms = 46.0 - 20.0 * (u / 0.25)
+                elif u <= 0.65:
+                    base_ms = 22.0
+                else:
+                    tail_u = (u - 0.65) / 0.35
+                    base_ms = 24.0 + 68.0 * (tail_u**1.5)
+            delays.append(
+                lognormal_delay_s(
+                    base_ms,
+                    sigma=0.20,
+                    min_ms=14.0,
+                    max_ms=165.0,
+                    rng=r,
+                )
+            )
+
+        post_pause = (
+            lognormal_delay_s(205.0, sigma=0.24, min_ms=140.0, max_ms=320.0, rng=r)
+            if s_idx < len(strokes) - 1
+            else 0.0
+        )
+        plan.append(
+            {
+                "notches": k,
+                "inter_notch_delays_s": delays,
+                "post_stroke_pause_s": post_pause,
+            }
+        )
+
+    return plan
