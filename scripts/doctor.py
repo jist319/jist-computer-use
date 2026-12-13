@@ -16,7 +16,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from human_computer_use import __version__
 from human_computer_use.config import SETTINGS
 from human_computer_use.mcp_server import collect_environment_diagnostics
-from human_computer_use.screen_dom import extract_screen_dom
+from human_computer_use.screen_dom import extract_screen_dom, prewarm_screen_dom
 from human_computer_use.x11_driver import capture_raw_jpeg_bytes, get_controller
 
 
@@ -52,6 +52,7 @@ def main() -> int:
             f"[OK] Screen Capture   : 1280x800 JPEG ({len(jpeg) / 1024:.1f} KB) captured in {shot_ms:.1f} ms"
         )
         try:
+            prewarm_screen_dom(background=False)
             snap = extract_screen_dom(detail="standard", update_cache=False)
             print(
                 f"[OK] Local Screen DOM : {len(snap.elements)} UI elements extracted via RapidOCR ONNX in {snap.ocr_ms} ms"

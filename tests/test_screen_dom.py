@@ -124,6 +124,67 @@ def test_click_and_fill_element_via_smart_flow_and_batch_with_submit_guard(
     assert guard_res["ok"] is False
     assert guard_res["halted_reason"] == "final_submit_guarded"
 
+    # 3) offset_y shifts landing above a caption (e.g. Google Docs '+' card above '空白文档')
+    off_res = smart_flow.actuate_screen_element(1, offset_y=-120)
+    assert off_res["ok"] is True
+    assert off_res["offset"] == {"x": 0, "y": -120}
+    assert 280 <= glides[-1][1] <= 330
+
+
+def test_expand_compound_horizontal_nav_tabs_and_menus_accurately(capsys) -> None:
+    screen_dom.prewarm_screen_dom(background=False)
+    assert capsys.readouterr().out == ""
+
+    raw = [
+        # Merged Chrome tabs on top bar (top=54 <= 110)
+        {
+            "text": "◆Jev模型价格咨询×|Usage",
+            "kind": "text",
+            "confidence": 0.96,
+            "box": {"left": 560, "top": 54, "right": 840, "bottom": 78},
+        },
+        # Merged Hacker News pipe nav bar (glued 'YHackerNewsnew|...')
+        {
+            "text": "YHackerNewsnew|past|comments|ask|show|jobs|submit",
+            "kind": "text",
+            "confidence": 0.98,
+            "box": {"left": 205, "top": 206, "right": 710, "bottom": 228},
+        },
+        # Merged Google Docs Chinese menu bar
+        {
+            "text": "文件编辑查看插入格式工具Gemini扩展程序帮助",
+            "kind": "text",
+            "confidence": 0.99,
+            "box": {"left": 70, "top": 238, "right": 614, "bottom": 262},
+        },
+        # Single document title containing '|' lower on page (must NOT be split!)
+        {
+            "text": "2026-07-10|小暑养心：",
+            "kind": "text",
+            "confidence": 0.97,
+            "box": {"left": 1440, "top": 1104, "right": 1644, "bottom": 1128},
+        },
+    ]
+    elements, _rows_txt = screen_dom.group_elements_into_rows(raw)
+    by_text = {e.text: e for e in elements}
+
+    # 1) Merged Chrome tabs split cleanly
+    assert "Usage" in by_text
+    assert by_text["Usage"].center["x"] > 740
+
+    # 2) Hacker News nav links split cleanly, including 'new' and 'show' near real x≈575-605
+    for nav_tok in ("new", "past", "comments", "ask", "show", "jobs", "submit"):
+        assert nav_tok in by_text
+    assert 560 <= by_text["show"].center["x"] <= 610
+
+    # 3) Google Docs menu items split into 9 distinct clickable items in left-to-right order
+    for menu_tok in ("文件", "编辑", "查看", "插入", "格式", "工具", "Gemini", "扩展程序", "帮助"):
+        assert menu_tok in by_text
+    assert by_text["文件"].center["x"] < by_text["插入"].center["x"] < by_text["帮助"].center["x"]
+
+    # 4) Single-pipe date document title lower on screen remains intact
+    assert "2026-07-10|小暑养心：" in by_text
+
 
 def test_jev_dom_choice_and_hybrid_autopilot_prefers_ocr_box(
     tmp_path: Path, monkeypatch

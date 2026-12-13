@@ -87,7 +87,9 @@ Call `list_windows` once (`7ms`) to lock onto the creator Chrome `window_id` (th
 
 Whenever you want direct control over an unfamiliar app or web page without screenshot latency:
 1. Call `get_screen_map()` -> returns row-aligned `[y≈ 152] [#16] 作品分析 @(178,154) | [#18] 导出数据 @(1210,154)`.
+   - Horizontal pipe-delimited nav bars (`new | past | ask | show | jobs`) and standard app menu bars (`文件 / 编辑 / 查看 / 插入 / 格式 / 工具...`) are **automatically split into individual `[#ID]`s** — click their `[#ID]` directly without extra `extra_icon_targets` calls!
 2. Call `click_element(element_id=18)` (or `click_element(element_id=22, then_type_text="标题", hashtags=["AI"])`) -> lands inside `#18`'s exact bounding box via 2D Gaussian `HumanMoveMouse` and returns `updated_screen_map` in ~0.5s!
+3. **Thumbnail / Icon Cards with Captions Below** (e.g. Google Docs template cards where `"空白文档"` sits *below* the clickable `+` thumbnail card): pass `offset_y=-120` to `click_element(element_id=N, offset_y=-120)` (or use `locate_and_click` in `run_smart_flow`) so the click lands squarely on the card above the caption on the first try!
 
 ---
 

@@ -2,6 +2,10 @@
 
 ## Completed Milestones
 
+### v2.5.1 — Horizontal Nav/Menu Auto-Splitting, Card Offsets & Zero-Cold-Start ONNX Prewarm
+- Added `expand_compound_horizontal_items` in `screen_dom.py` to automatically split compact `|`-separated nav bars (e.g. `new | past | ask | show | jobs`), merged Chrome tabs (`TabA×|TabB`), and desktop/Google Docs menu bars (`文件 / 编辑 / 查看 / 插入 / 格式 / 工具...`) into individually clickable `[#ID]` sub-boxes.
+- Added `offset_x` / `offset_y` to `click_element` (and `run_smart_flow` / `run_batch`) for one-shot clicking of thumbnail/icon cards positioned adjacent to their text captions, plus non-blocking background ONNX `RapidOCR` pre-warming on MCP server startup.
+
 ### v2.5.0 — Local ONNX Screen DOM (`RapidOCR`) + Hybrid JEV `choice + box` Universal Acceleration
 - Built `human_computer_use/screen_dom.py` (`get_screen_map` & `click_element` MCP tools, plus `extract_screen_map` / `click_element` / `fill_element` inside `run_smart_flow` & `run_batch`), converting live `2560x1600` X11 screens into row-aligned `[#1]..[#N]` structured text & data tables in ~0.5s locally via ONNX `RapidOCR` (stdout-guarded for MCP `stdio` safety).
 - Eliminated `30–90s` main-LLM screenshot reasoning turns when reading creator analytics tables or navigating desktop/web UIs (`screenshot_after=False` default on `click_element` and `jev_autopilot`, returning `screen_map_rows` in pure text).

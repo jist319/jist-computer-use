@@ -219,6 +219,8 @@ def actuate_screen_element(
     button: str = "left",
     clicks: int = 1,
     speed_factor: float = SETTINGS.default_speed_factor,
+    offset_x: int = 0,
+    offset_y: int = 0,
     then_type_text: str | None = None,
     clear_first: bool = True,
     press_enter: bool = False,
@@ -268,10 +270,20 @@ def actuate_screen_element(
         "then_select_file": then_select_file,
         "then_confirm_save": then_confirm_save,
     }
-    landing = sample_box_landing_point(el.box, snap.desktop_width, snap.desktop_height)
+    target_box = el.box
+    if offset_x or offset_y:
+        bw = max(8, el.box["right"] - el.box["left"])
+        bh = max(8, el.box["bottom"] - el.box["top"])
+        nl = max(3, min(snap.desktop_width - bw - 4, el.box["left"] + int(offset_x)))
+        nt = max(3, min(snap.desktop_height - bh - 4, el.box["top"] + int(offset_y)))
+        target_box = {"left": nl, "top": nt, "right": nl + bw, "bottom": nt + bh}
+
+    landing = sample_box_landing_point(target_box, snap.desktop_width, snap.desktop_height)
     res = _actuate_located_step(step_like, landing, "screen_dom_gauss", speed_factor)
     res["element_id"] = el.id
     res["element_text"] = el.text
+    if offset_x or offset_y:
+        res["offset"] = {"x": int(offset_x), "y": int(offset_y)}
     return res
 
 
@@ -902,6 +914,8 @@ def execute_smart_flow(
                     button=str(step.get("button", "left")),
                     clicks=int(step.get("clicks", 1)),
                     speed_factor=step_speed,
+                    offset_x=int(step.get("offset_x", 0)),
+                    offset_y=int(step.get("offset_y", 0)),
                     then_type_text=(
                         str(step["text"])
                         if "text" in step

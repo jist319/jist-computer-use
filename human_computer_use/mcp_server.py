@@ -28,7 +28,7 @@ from .desktop_ops import (
 from .human_kinematics import aim_settle_delay_s, jitter_target_point
 from .jev_client import JEV_CLIENT, capture_native_pil
 from .logger import TELEMETRY, read_action_records, summarize_action_records
-from .screen_dom import extract_screen_dom, format_screen_map_payload
+from .screen_dom import extract_screen_dom, format_screen_map_payload, prewarm_screen_dom
 from .smart_flow import actuate_screen_element, execute_autonomous_goal_loop, execute_smart_flow
 from .x11_driver import (
     CoordinateSpace,
@@ -705,6 +705,8 @@ def click_element(
     button: Literal["left", "right", "middle"] = "left",
     clicks: int = 1,
     speed_factor: float = 2.6,
+    offset_x: int = 0,
+    offset_y: int = 0,
     then_type_text: str | None = None,
     clear_first: bool = True,
     press_enter: bool = False,
@@ -718,6 +720,8 @@ def click_element(
     Click (and optionally fill/upload/save) `[#element_id]` from `get_screen_map` via 2D Gaussian HumanMoveMouse!
 
     - Zero pixel-guessing errors: lands inside `#element_id`'s exact native bounding box.
+    - Use `offset_y` / `offset_x` when clicking an icon/thumbnail card positioned adjacent to its text caption
+      (e.g. `offset_y=-120` to click a Google Docs `+` template card directly above `#ID 空白文档`).
     - When `refresh_map_after=True` and `screenshot_after=False` (default), returns the updated
       structured text Screen Map in ~0.5s so the LLM can keep acting in pure text without 60s image waits!
     """
@@ -728,6 +732,8 @@ def click_element(
             button=button,
             clicks=clicks,
             speed_factor=speed_factor,
+            offset_x=offset_x,
+            offset_y=offset_y,
             then_type_text=then_type_text,
             clear_first=clear_first,
             press_enter=press_enter,
@@ -747,6 +753,8 @@ def click_element(
             "element_id": element_id,
             "button": button,
             "clicks": clicks,
+            "offset_x": offset_x,
+            "offset_y": offset_y,
             "has_text": then_type_text is not None,
             "refresh_map_after": refresh_map_after,
             "screenshot_after": screenshot_after,
@@ -948,8 +956,9 @@ def get_diagnostics(log_tail_limit: int = 200) -> str:
 
 
 def run_stdio_server() -> None:
-    """Initialize trajectory model, record server startup in logs, and start MCP stdio loop."""
+    """Initialize trajectory model, pre-warm ONNX Screen DOM in background, and start MCP stdio loop."""
     prewarm_controller()
+    prewarm_screen_dom(background=True)
     has_jev = bool(resolve_typesafe_api_key(SETTINGS.project_root / ".env"))
     TELEMETRY.info(
         "Starting human-computer-use MCP server v%s (pid=%d, DISPLAY=%s, jev_key=%s, log_dir=%s)",

@@ -73,6 +73,8 @@ def execute_batch_steps(
                     button=str(step.get("button", "left")),
                     clicks=int(step.get("clicks", 1)),
                     speed_factor=step_speed,
+                    offset_x=int(step.get("offset_x", 0)),
+                    offset_y=int(step.get("offset_y", 0)),
                     then_type_text=(
                         str(step["text"])
                         if "text" in step

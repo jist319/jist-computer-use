@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import contextlib
 import io
+import re
+import threading
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -25,24 +28,52 @@ from .jev_client import capture_native_pil
 from .logger import TELEMETRY
 
 _OCR_ENGINE: Any = None
+_OCR_LOCK = threading.Lock()
+_PIPE_SPLIT_RE = re.compile(r"[|｜]")
+_TAB_CLOSE_PIPE_RE = re.compile(r"[×xX]\s*[|｜]")
+_BRAND_TRAILING_NAV_RE = re.compile(r"^(.+?[A-Z][a-z]{2,})(new|past|home|top|best|ask|show)$")
+_APP_MENU_TOKEN_RE = re.compile(
+    r"(扩展程序|幻灯片|文件|编辑|查看|视图|插入|格式|排列|表格|数据|工具|插件|窗口|Gemini|帮助|"
+    r"Extensions|Add-ons|Arrange|Format|Insert|Window|Table|Slide|Tools|File|Edit|View|Data|Help)"
+)
 
 
 def _get_ocr_engine() -> Any:
-    """Lazy-init singleton RapidOCR engine with stdout guard for MCP stdio safety."""
+    """Thread-safe lazy-init singleton RapidOCR engine with stdout guard for MCP stdio safety."""
     global _OCR_ENGINE
     if _OCR_ENGINE is None:
-        with contextlib.redirect_stdout(io.StringIO()):
-            from rapidocr_onnxruntime import RapidOCR
+        with _OCR_LOCK:
+            if _OCR_ENGINE is None:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    from rapidocr_onnxruntime import RapidOCR
 
-            _OCR_ENGINE = RapidOCR(
-                print_verbose=False,
-                use_cls=False,
-                intra_op_num_threads=8,
-                inter_op_num_threads=2,
-                det_limit_side_len=736,
-                rec_batch_num=6,
-            )
+                    _OCR_ENGINE = RapidOCR(
+                        print_verbose=False,
+                        use_cls=False,
+                        intra_op_num_threads=8,
+                        inter_op_num_threads=2,
+                        det_limit_side_len=736,
+                        rec_batch_num=6,
+                    )
     return _OCR_ENGINE
+
+
+def prewarm_screen_dom(background: bool = True) -> None:
+    """Pre-load ONNX RapidOCR models and thread-pool so the first `get_screen_map` has 0s cold-start."""
+
+    def _warm() -> None:
+        try:
+            ocr = _get_ocr_engine()
+            dummy = np.full((32, 96, 3), 255, dtype=np.uint8)
+            with contextlib.redirect_stdout(io.StringIO()):
+                ocr(dummy, use_cls=False)
+        except Exception as exc:
+            TELEMETRY.debug("ScreenDOM prewarm skipped: %s", exc)
+
+    if background:
+        threading.Thread(target=_warm, name="hcu-ocr-prewarm", daemon=True).start()
+    else:
+        _warm()
 
 
 @dataclass(frozen=True)
@@ -75,6 +106,160 @@ class ScreenMapSnapshot:
 LAST_SCREEN_MAP: ScreenMapSnapshot | None = None
 
 
+def _char_visual_weight(ch: str) -> float:
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 1.85
+    if ch in "ilIjtfr|!.,:;' ":
+        return 0.55
+    if ch in "WMm@%":
+        return 1.28
+    return 1.0
+
+
+def _text_visual_weight(s: str) -> float:
+    return sum(_char_visual_weight(c) for c in s)
+
+
+def _slice_box_by_char_spans(
+    text: str,
+    box: dict[str, int],
+    spans: list[tuple[int, int]],
+) -> list[tuple[str, dict[str, int]]]:
+    cum = [0.0] * (len(text) + 1)
+    for idx, ch in enumerate(text):
+        cum[idx + 1] = cum[idx] + _char_visual_weight(ch)
+    total_w = max(0.1, cum[-1])
+    bw = max(4, box["right"] - box["left"])
+
+    sliced: list[tuple[str, dict[str, int]]] = []
+    for raw_s, raw_e in spans:
+        s, e = raw_s, raw_e
+        while s < e and text[s].isspace():
+            s += 1
+        while e > s and text[e - 1].isspace():
+            e -= 1
+        if s >= e:
+            continue
+        label = text[s:e]
+        sub_l = box["left"] + round(bw * (cum[s] / total_w))
+        sub_r = max(sub_l + 4, min(box["right"], box["left"] + round(bw * (cum[e] / total_w))))
+        sliced.append(
+            (
+                label,
+                {
+                    "left": sub_l,
+                    "top": box["top"],
+                    "right": sub_r,
+                    "bottom": box["bottom"],
+                },
+            )
+        )
+    return sliced
+
+
+def expand_compound_horizontal_items(raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Split merged single-line nav bars (`a | b | c`), merged Chrome tabs (`TabA×|TabB`),
+    and merged desktop/Docs menu bars (`文件编辑查看插入格式工具...`) into individually clickable items.
+    """
+    expanded: list[dict[str, Any]] = []
+
+    for item in raw_items:
+        if item.get("kind", "text") != "text":
+            expanded.append(item)
+            continue
+        text = str(item.get("text", "")).strip()
+        box = item["box"]
+        bw = box["right"] - box["left"]
+        bh = box["bottom"] - box["top"]
+        if bh > 56 or bw < 90 or len(text) < 6:
+            expanded.append(item)
+            continue
+
+        # 1) Multi-pipe horizontal navigation bars (e.g. "YHacker News new|past|comments|ask|show|jobs|submit")
+        #    or merged Chrome tabs ("◆Jev模型价格咨询×|Usage")
+        pipe_count = text.count("|") + text.count("｜")
+        is_merged_tab = pipe_count >= 1 and box["top"] <= 110 and bool(_TAB_CLOSE_PIPE_RE.search(text))
+        if pipe_count >= 2 or is_merged_tab:
+            spans: list[tuple[int, int]] = []
+            cursor = 0
+            for m in _PIPE_SPLIT_RE.finditer(text):
+                if m.start() > cursor:
+                    spans.append((cursor, m.start()))
+                cursor = m.end()
+            if cursor < len(text):
+                spans.append((cursor, len(text)))
+
+            clean_segs = [text[s:e].strip() for s, e in spans if text[s:e].strip()]
+            max_seg_len = max((len(seg) for seg in clean_segs), default=999)
+            if (is_merged_tab and len(clean_segs) >= 2) or (
+                len(clean_segs) >= 3 and max_seg_len <= 32
+            ):
+                # Isolate trailing first nav link if glued to brand name before first '|'
+                if pipe_count >= 2 and spans:
+                    s0, e0 = spans[0]
+                    seg0 = text[s0:e0].rstrip()
+                    seg0_end = s0 + len(seg0)
+                    ws_match = re.search(r"\s+(\S{2,12})$", seg0)
+                    if ws_match:
+                        nav_s = s0 + ws_match.start(1)
+                        spans = [(s0, ws_match.start() + s0), (nav_s, seg0_end)] + spans[1:]
+                    else:
+                        camel_m = _BRAND_TRAILING_NAV_RE.match(seg0)
+                        if camel_m:
+                            split_at = s0 + camel_m.end(1)
+                            spans = [(s0, split_at), (split_at, seg0_end)] + spans[1:]
+
+                sub_boxes = _slice_box_by_char_spans(text, box, spans)
+                if len(sub_boxes) >= 2:
+                    for sub_txt, sub_box in sub_boxes:
+                        expanded.append(
+                            {
+                                "text": sub_txt,
+                                "kind": "text",
+                                "confidence": item.get("confidence", 0.95),
+                                "box": sub_box,
+                            }
+                        )
+                    continue
+
+        # 2) Merged standard application menu bars (e.g. Google Docs / WPS "文件编辑查看插入格式工具...帮助")
+        menu_matches = list(_APP_MENU_TOKEN_RE.finditer(text))
+        if len(menu_matches) >= 4:
+            non_space_len = len(re.sub(r"\s+", "", text))
+            matched_len = sum(len(m.group(0)) for m in menu_matches)
+            if non_space_len > 0 and (matched_len / non_space_len) >= 0.78:
+                weights = [_text_visual_weight(m.group(0)) for m in menu_matches]
+                gap_w = 1.35
+                total_menu_w = sum(weights) + gap_w * (len(menu_matches) - 1)
+                acc = 0.0
+                for idx_m, m in enumerate(menu_matches):
+                    w_i = weights[idx_m]
+                    sub_l = box["left"] + round(bw * (acc / total_menu_w))
+                    sub_r = max(
+                        sub_l + 4,
+                        min(box["right"], box["left"] + round(bw * ((acc + w_i) / total_menu_w))),
+                    )
+                    expanded.append(
+                        {
+                            "text": m.group(0),
+                            "kind": "text",
+                            "confidence": item.get("confidence", 0.95),
+                            "box": {
+                                "left": sub_l,
+                                "top": box["top"],
+                                "right": sub_r,
+                                "bottom": box["bottom"],
+                            },
+                        }
+                    )
+                    acc += w_i + gap_w
+                continue
+
+        expanded.append(item)
+
+    return expanded
+
+
 def group_elements_into_rows(
     raw_items: list[dict[str, Any]],
 ) -> tuple[list[ScreenElement], str]:
@@ -83,6 +268,8 @@ def group_elements_into_rows(
     """
     if not raw_items:
         return [], "(No text or UI elements detected on screen)"
+
+    raw_items = expand_compound_horizontal_items(raw_items)
 
     # Sort preliminarily by vertical center, then left x
     prelim = sorted(
@@ -172,7 +359,7 @@ def extract_screen_dom(
         origin_x, origin_y = x0, y0
 
     reg_w, reg_h = work_img.size
-    max_w = 2560 if detail == "high" else 1720
+    max_w = 2560 if detail == "high" else 1440
     scale = min(1.0, max_w / max(1, reg_w))
     if scale < 1.0:
         ocr_img = work_img.resize(
