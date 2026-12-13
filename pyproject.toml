@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "human-computer-use"
-version = "2.4.0"
-description = "High-speed human-trajectory Linux X11 Computer Use MCP server powered by HumanMoveMouse + TypeSafe JEV"
+version = "2.5.0"
+description = "High-speed human-trajectory Linux X11 Computer Use MCP server powered by HumanMoveMouse + Screen DOM + TypeSafe JEV"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -13,8 +13,10 @@ dependencies = [
     "humanmovemouse>=1.2.0",
     "mcp>=2.3.0",
     "mss>=10.0.0",
+    "onnxruntime>=1.18.0",
     "pillow>=10.0.0",
     "python-xlib>=0.33",
+    "rapidocr-onnxruntime>=1.4.0",
 ]
 
 [project.optional-dependencies]

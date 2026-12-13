@@ -569,12 +569,74 @@ class JevClient:
             "choices": parsed_choices,
         }
 
+    def select_element_from_dom(
+        self,
+        elements: list[Any],
+        *,
+        target_description: str,
+        min_confidence: float = 0.58,
+    ) -> dict[str, Any] | None:
+        """Use ultra-fast text-only JEV `choice` (~150-280ms, zero image upload) to match a
+        semantic target description against extracted Screen DOM elements.
+
+        Returns `{"element": el, "confidence": float, "jev_latency_ms": int}` or `None` if
+        JEV determines none of the text elements match (e.g. unlabeled icon or empty input box).
+        """
+        if not elements:
+            return None
+
+        # Cap to 220 options so total criteria stay well below TypeSafe's 255-option choice limit
+        capped = elements[:220]
+        by_key: dict[str, Any] = {}
+        criteria: dict[str, str] = {}
+        for el in capped:
+            key = f"el_{el.id}"
+            by_key[key] = el
+            criteria[key] = (
+                f"UI element #{el.id}: text=\"{el.text}\" at ({el.center['x']}, {el.center['y']})"
+            )
+        criteria["__none__"] = (
+            "None of the listed text labels match the requested target (for example, the target "
+            "is an empty input area without matching label text, a blank canvas, or an unlabeled icon)."
+        )
+
+        resp = self.query_system_one(
+            state={
+                "target_to_click": target_description,
+                "element_count": len(capped),
+            },
+            questions={
+                "pick": {
+                    "type": "choice",
+                    "instructions": (
+                        "Which UI element in `criteria` best matches or serves the exact same "
+                        "functional intent as `target_to_click` (including close platform synonyms "
+                        "like 导出数据/下载表格 or 笔记数据/内容分析/作品数据)? Select `__none__` if no "
+                        "listed text label is the actual clickable target."
+                    ),
+                    "criteria": criteria,
+                }
+            },
+        )
+        ans = (resp.get("answers") or {}).get("pick") or {}
+        chosen_key = str(ans.get("choice") or "__none__")
+        conf = float(ans.get("confidence", 0.0))
+        if chosen_key == "__none__" or chosen_key not in by_key or conf < min_confidence:
+            return None
+
+        return {
+            "element": by_key[chosen_key],
+            "confidence": round(conf, 4),
+            "jev_latency_ms": int(resp.get("_latency_ms", 0)),
+        }
+
     def decide_autonomous_step(
         self,
         pil_img: PILImage.Image,
         *,
         goal: str,
         recent_actions: list[str] | None = None,
+        dom_elements: list[Any] | None = None,
         allow_final_submit: bool = False,
         refine_low_confidence: bool = True,
     ) -> dict[str, Any]:
@@ -663,7 +725,26 @@ class JevClient:
             },
         }
 
-        state_obj = {
+        dom_by_key: dict[str, Any] = {}
+        if dom_elements:
+            dom_criteria: dict[str, str] = {}
+            for el in dom_elements[:200]:
+                k = f"el_{el.id}"
+                dom_by_key[k] = el
+                dom_criteria[k] = f"#{el.id} \"{el.text}\" @({el.center['x']},{el.center['y']})"
+            dom_criteria["__vision_box__"] = (
+                "Target is an unlabeled icon (e.g. × / +) or not in the OCR text list; use vision box."
+            )
+            questions["dom_pick"] = {
+                "type": "choice",
+                "instructions": (
+                    "If `decision` clicks a UI control or dialog button, which OCR text element "
+                    f"should be clicked to advance `goal` (without repeating `recent_actions`)?{submit_rule}"
+                ),
+                "criteria": dom_criteria,
+            }
+
+        state_obj: dict[str, Any] = {
             "screen": screen_ref,
             "goal": goal,
             "recent_actions": recent_actions or [],
@@ -700,69 +781,92 @@ class JevClient:
 
         target_info: dict[str, Any] | None = None
         if action_choice in box_key_map:
-            b_key, zoom_instr = box_key_map[action_choice]
-            b_ans = answers.get(b_key) or {}
-            raw_box = b_ans.get("box") or {"top": 0.0, "bottom": 0.0, "left": 0.0, "right": 0.0}
-            b_conf = float(b_ans.get("confidence", 0.0))
-            mapped = map_normalized_box_to_pixels(
-                raw_box,
-                prepared,
-                origin_x=0,
-                origin_y=0,
-                region_w=desktop_w,
-                region_h=desktop_h,
-                desktop_w=desktop_w,
-                desktop_h=desktop_h,
-            )
-            refined = False
-            if refine_low_confidence and 0.22 <= b_conf < self.settings.jev_refine_below_confidence:
-                x0, y0, x1, y1 = compute_zoom_crop_window(
-                    desktop_w, desktop_h, mapped["pixel_box"]
+            # Prefer exact pixel-accurate RapidOCR element box when dom_pick matched confidently!
+            dom_ans = answers.get("dom_pick") or {}
+            dom_key = str(dom_ans.get("choice") or "")
+            dom_conf = float(dom_ans.get("confidence", 0.0))
+            if dom_key in dom_by_key and dom_conf >= 0.58:
+                matched_el = dom_by_key[dom_key]
+                target_info = {
+                    "confidence": round(dom_conf, 4),
+                    "refined_zoom": False,
+                    "matched_element_id": matched_el.id,
+                    "matched_text": matched_el.text,
+                    "center": matched_el.center,
+                    "pixel_box": matched_el.box,
+                }
+            else:
+                b_key, zoom_instr = box_key_map[action_choice]
+                b_ans = answers.get(b_key) or {}
+                raw_box = b_ans.get("box") or {
+                    "top": 0.0,
+                    "bottom": 0.0,
+                    "left": 0.0,
+                    "right": 0.0,
+                }
+                b_conf = float(b_ans.get("confidence", 0.0))
+                mapped = map_normalized_box_to_pixels(
+                    raw_box,
+                    prepared,
+                    origin_x=0,
+                    origin_y=0,
+                    region_w=desktop_w,
+                    region_h=desktop_h,
+                    desktop_w=desktop_w,
+                    desktop_h=desktop_h,
                 )
-                crop_pil = pil_img.crop((x0, y0, x1, y1))
-                crop_prep = prepare_pil_for_jev(crop_pil)
-                crop_ref = f"crop-{uuid.uuid4().hex[:8]}"
-                local_prompt = (
-                    f"the single best visible UI control to click next for `{goal}` in `crop`"
-                    if action_choice == "click_next_ui"
-                    else zoom_instr
-                )
-                try:
-                    crop_resp = self.query_system_one(
-                        state={"crop": crop_ref, "goal": goal},
-                        assets={crop_ref: {"type": "image", "part": "crop_jpg"}},
-                        file_parts={"crop_jpg": crop_prep.jpeg_bytes},
-                        questions={
-                            "zoom_box": {
-                                "type": "box",
-                                "instructions": local_prompt,
-                            }
-                        },
+                refined = False
+                if (
+                    refine_low_confidence
+                    and 0.22 <= b_conf < self.settings.jev_refine_below_confidence
+                ):
+                    x0, y0, x1, y1 = compute_zoom_crop_window(
+                        desktop_w, desktop_h, mapped["pixel_box"]
                     )
-                    total_jev_ms += int(crop_resp.get("_latency_ms", 0))
-                    z_ans = (crop_resp.get("answers") or {}).get("zoom_box") or {}
-                    z_conf = float(z_ans.get("confidence", 0.0))
-                    if z_ans.get("box") and z_conf >= b_conf:
-                        mapped = map_normalized_box_to_pixels(
-                            z_ans["box"],
-                            crop_prep,
-                            origin_x=x0,
-                            origin_y=y0,
-                            region_w=(x1 - x0),
-                            region_h=(y1 - y0),
-                            desktop_w=desktop_w,
-                            desktop_h=desktop_h,
+                    crop_pil = pil_img.crop((x0, y0, x1, y1))
+                    crop_prep = prepare_pil_for_jev(crop_pil)
+                    crop_ref = f"crop-{uuid.uuid4().hex[:8]}"
+                    local_prompt = (
+                        f"the single best visible UI control to click next for `{goal}` in `crop`"
+                        if action_choice == "click_next_ui"
+                        else zoom_instr
+                    )
+                    try:
+                        crop_resp = self.query_system_one(
+                            state={"crop": crop_ref, "goal": goal},
+                            assets={crop_ref: {"type": "image", "part": "crop_jpg"}},
+                            file_parts={"crop_jpg": crop_prep.jpeg_bytes},
+                            questions={
+                                "zoom_box": {
+                                    "type": "box",
+                                    "instructions": local_prompt,
+                                }
+                            },
                         )
-                        b_conf = z_conf
-                        refined = True
-                except Exception as exc:
-                    self.telemetry.warning("Autopilot zoom refinement skipped: %s", exc)
+                        total_jev_ms += int(crop_resp.get("_latency_ms", 0))
+                        z_ans = (crop_resp.get("answers") or {}).get("zoom_box") or {}
+                        z_conf = float(z_ans.get("confidence", 0.0))
+                        if z_ans.get("box") and z_conf >= b_conf:
+                            mapped = map_normalized_box_to_pixels(
+                                z_ans["box"],
+                                crop_prep,
+                                origin_x=x0,
+                                origin_y=y0,
+                                region_w=(x1 - x0),
+                                region_h=(y1 - y0),
+                                desktop_w=desktop_w,
+                                desktop_h=desktop_h,
+                            )
+                            b_conf = z_conf
+                            refined = True
+                    except Exception as exc:
+                        self.telemetry.warning("Autopilot zoom refinement skipped: %s", exc)
 
-            target_info = {
-                "confidence": round(b_conf, 4),
-                "refined_zoom": refined,
-                **mapped,
-            }
+                target_info = {
+                    "confidence": round(b_conf, 4),
+                    "refined_zoom": refined,
+                    **mapped,
+                }
 
         return {
             "ok": True,

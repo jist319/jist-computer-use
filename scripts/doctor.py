@@ -16,6 +16,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from human_computer_use import __version__
 from human_computer_use.config import SETTINGS
 from human_computer_use.mcp_server import collect_environment_diagnostics
+from human_computer_use.screen_dom import extract_screen_dom
 from human_computer_use.x11_driver import capture_raw_jpeg_bytes, get_controller
 
 
@@ -42,7 +43,7 @@ def main() -> int:
     traj_ms = (time.perf_counter() - t0) * 1000
     print(f"[OK] HumanMoveMouse   : {len(xy)} trajectory points generated in {traj_ms:.2f} ms")
 
-    # Benchmark mss screenshot capture (if X11 connected)
+    # Benchmark mss screenshot capture + Local ONNX Screen DOM (if X11 connected)
     if x11.get("connected"):
         t1 = time.perf_counter()
         jpeg = capture_raw_jpeg_bytes(max_width=1280, max_height=800, quality=68)
@@ -50,6 +51,14 @@ def main() -> int:
         print(
             f"[OK] Screen Capture   : 1280x800 JPEG ({len(jpeg) / 1024:.1f} KB) captured in {shot_ms:.1f} ms"
         )
+        try:
+            snap = extract_screen_dom(detail="standard", update_cache=False)
+            print(
+                f"[OK] Local Screen DOM : {len(snap.elements)} UI elements extracted via RapidOCR ONNX in {snap.ocr_ms} ms"
+            )
+        except Exception as exc:
+            ok = False
+            print(f"[FAIL] Local Screen DOM: RapidOCR failed -> {exc}")
 
     # Check required system binaries
     required_bins = ("xdotool", "wmctrl", "xclip")

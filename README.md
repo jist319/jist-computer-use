@@ -1,12 +1,13 @@
-# human-computer-use (v2.4.0)
+# human-computer-use (v2.5.0)
 
-面向 **Debian / Linux X11** 桌面的高速拟人鼠标轨迹 **Model Context Protocol (MCP) Server**（集成 **TypeSafe JEV `jev-1.14.0` 毫秒级视觉闭环定位** + **`HumanMoveMouse` 零 CDP 物理轨迹**），专为 **Google Antigravity** 等支持 MCP 的 AI Agent 设计。
+面向 **Debian / Linux X11** 桌面的高速拟人鼠标轨迹 **Model Context Protocol (MCP) Server**（集成 **本地 ONNX `RapidOCR` 结构化屏幕 DOM** + **TypeSafe JEV `jev-1.14.0` 毫秒级视觉闭环定位** + **`HumanMoveMouse` 零 CDP 物理轨迹**），专为 **Google Antigravity** 等支持 MCP 的 AI Agent 设计。
 
 ## 核心特性
 
-1. **「大脑一次派单 + JEV 小脑本地闭环」极速架构（`run_smart_flow` & `jev_inspect`）**：
-   - Antigravity 主大模型（大脑）只需一次性下发语义步骤清单（无需逐步看图算坐标），由本地引擎直接截取 X11 画面发往 **TypeSafe JEV (`jev-1.14.0`)** 并发定位（单次同时判断有无验证码/遮挡弹窗 + 框出多个输入框 `box` 坐标）。
-   - **同屏多字段合并定位**：同一表单上连续的标题框、正文框等步骤自动共享 **1 张截图 + 1 次 JEV 请求**，连填多项；对中等置信度小控件自动裁剪 `2560x1600` 原生高清局部图二次放大精定位，并将验证通过的坐标写入 `logs/site_memory.json`（站点坐标记忆）。
+1. **「本地 ONNX 屏幕结构化 DOM + JEV 小脑 + 大模型纯文本极速决策」（`get_screen_map` / `click_element` / `jev_autopilot`）**：
+   - **彻底消除大图思考等待（`60s -> ~0.5s`）**：内置本地 CPU ONNX `RapidOCR`（`screen_dom.py`），约 `0.5s` 将 `2560x1600` 全屏画面转化为按行对齐的 `[#1]..[#N]` 结构化文本与数据表格（`rows_view`），大模型无需看截图即可秒读各平台播放量/点赞/完播率，并通过 `click_element(id)` 零像素误差精准点击。
+   - **混合自主导航（`jev_autopilot` / `run_smart_flow`）**：将 `RapidOCR` 像素级精准文本框与 **TypeSafe JEV (`jev-1.14.0`)** 的 `choice + box + noul` 视觉定位融合——有字菜单/按钮直接命中 OCR 精确框，无字图标（`×` 关闭弹窗等）自动回退 JEV 视觉框，自动确认系统 GTK `保存(S)` 弹窗并返回纯文本 `screen_map_rows` + `downloaded_files`。
+   - **同屏多字段合并定位 & 站点记忆**：同一表单连续的标题框、正文框共享 **1 张截图 + 1 次 JEV 请求**；对低置信度小控件自动裁剪 `2560x1600` 原生高清局部图二次放大精定位，并缓存至 `logs/site_memory.json`。
    - **全程零 Chrome 扩展、零 `chrome.debugger` (CDP)**：所有点击和输入 100% 走系统外层 X11 + `HumanMoveMouse`，兼顾极速与最高风控隐蔽性。
 
 1. **原生 `Xlib` 极速拟人鼠标轨迹**：
@@ -41,7 +42,10 @@ HumanComputerUse/
 │   ├── config.py               # 环境变量与路径配置管理
 │   ├── logger.py               # 双通道轮转日志（server.log + actions.jsonl）与失败快照
 │   ├── x11_driver.py           # Xlib XTEST 拟人轨迹驱动、截屏与坐标自适应缩放
-│   ├── desktop_ops.py          # 窗口管理、防乱码粘贴、安全文件弹窗选择、Chrome 标签控制
+│   ├── desktop_ops.py          # 窗口管理、防乱码粘贴、安全文件弹窗选择、保存弹窗确认、Chrome 标签控制
+│   ├── screen_dom.py           # 本地 ONNX RapidOCR 结构化屏幕 DOM 提取与行对齐 [#ID] 映射
+│   ├── jev_client.py           # TypeSafe JEV (jev-1.14.0) 视觉定位与 DOM choice 混合路由客户端
+│   ├── smart_flow.py           # run_smart_flow / jev_autopilot / click_element 闭环执行引擎
 │   ├── batch.py                # run_batch 多步批量执行引擎
 │   └── mcp_server.py           # MCP 工具注册与遥测包装
 ├── scripts/
@@ -139,12 +143,14 @@ tail -f logs/server.log
 
 ---
 
-## 提供的 MCP 工具一览（共 19 个）
+## 提供的 MCP 工具一览（共 21 个）
 
 | 工具名 | 说明 |
 | :--- | :--- |
-| `jev_autopilot` | **自主导航首选**：只需给一句总目标（如“进入单篇作品数据列表并下载表格”），JEV 每 ~0.6s 自主通过 `choice + box` 决策点菜单/切标签/点下载/回车确认保存框，全程不退回主大模型 |
-| `run_smart_flow` | **多步/多标签闭环首选**：单轮一次性下发多平台语义任务流（支持嵌套 `autonomous_goal`、`optional: true`、同屏多字段单次合并定位及保存弹窗自动确认） |
+| `get_screen_map` | **纯文本极速读屏首选**：本地 ONNX `RapidOCR`（~0.5s）将 `2560x1600` 屏幕转化为按行对齐的 `[#ID]` 结构化文本与数据表（零图片 Token 开销，可选融合 JEV 无字图标框） |
+| `click_element` | **零误差 `[#ID]` 操作**：用 2D 高斯拟人轨迹精准点击 `get_screen_map` 返回的 `#element_id`（支持连带输入文本、`#话题`、选文件，并自动刷新纯文本屏幕字典） |
+| `jev_autopilot` | **混合自主导航首选**：只需给一句总目标，本地 `RapidOCR + JEV (choice + box)` 每 ~0.8s 自主点菜单/切标签/点下载/回车确认保存框，结束后直接返回纯文本 `screen_map_rows` 与 `downloaded_files` |
+| `run_smart_flow` | **多步/多标签闭环首选**：单轮一次性下发多平台任务流（支持 `extract_screen_map`、`click_element`、`autonomous_goal`、`optional: true` 及同屏多字段合并定位） |
 | `jev_inspect` | 通过 TypeSafe JEV (`jev-1.14.0`) 单次并发定位当前桌面多个目标控件的物理像素坐标、存在概率与页面状态 |
 | `screenshot` | 截取桌面画面（`detail="standard"` 默认 `1280x800`，`detail="high"` 原生分辨率） |
 | `run_batch` | 在单轮调用中顺序执行多步 UI 连招（含点击、拖拽、输入、加话题、选文件等），遇错即停并保存现场快照 |

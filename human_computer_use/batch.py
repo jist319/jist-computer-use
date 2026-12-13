@@ -18,6 +18,7 @@ from .desktop_ops import (
 )
 from .human_kinematics import aim_settle_delay_s, jitter_target_point, saccade_step_pause_s
 from .logger import TELEMETRY, TelemetryLogger
+from .smart_flow import actuate_screen_element
 from .x11_driver import (
     CoordinateSpace,
     capture_raw_jpeg_bytes,
@@ -64,6 +65,25 @@ def execute_batch_steps(
                 r = switch_chrome_tab_impl(
                     tab_index=step.get("tab_index"),
                     direction=step.get("direction", "next"),
+                )
+            elif act in ("click_element", "fill_element"):
+                elem_id = int(step.get("id") if step.get("id") is not None else step["element_id"])
+                r = actuate_screen_element(
+                    elem_id,
+                    button=str(step.get("button", "left")),
+                    clicks=int(step.get("clicks", 1)),
+                    speed_factor=step_speed,
+                    then_type_text=(
+                        str(step["text"])
+                        if "text" in step
+                        else step.get("then_type_text")
+                    ),
+                    clear_first=bool(step.get("clear_first", True)),
+                    press_enter=bool(step.get("press_enter", False)),
+                    hashtags=step.get("hashtags"),
+                    then_select_file=step.get("then_select_file"),
+                    then_confirm_save=step.get("then_confirm_save"),
+                    allow_final_submit=bool(step.get("allow_final_submit", False)),
                 )
             elif act == "move_mouse":
                 tx, ty = resolve_xy(step["x"], step["y"], step_space)

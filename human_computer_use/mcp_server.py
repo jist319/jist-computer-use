@@ -28,7 +28,8 @@ from .desktop_ops import (
 from .human_kinematics import aim_settle_delay_s, jitter_target_point
 from .jev_client import JEV_CLIENT, capture_native_pil
 from .logger import TELEMETRY, read_action_records, summarize_action_records
-from .smart_flow import execute_autonomous_goal_loop, execute_smart_flow
+from .screen_dom import extract_screen_dom, format_screen_map_payload
+from .smart_flow import actuate_screen_element, execute_autonomous_goal_loop, execute_smart_flow
 from .x11_driver import (
     CoordinateSpace,
     ScreenshotDetail,
@@ -48,26 +49,25 @@ from .x11_driver import (
 T = TypeVar("T")
 
 SERVER_INSTRUCTIONS = (
-    f"High-speed Linux X11 desktop automation powered by HumanMoveMouse + TypeSafe JEV (v{__version__}). "
-    "SPEED BEST PRACTICES (CRITICAL): "
-    "1) ZERO-ROUND-TRIP SEMANTIC PIPELINE (`run_smart_flow`): When `TYPESAFE_API_KEY` is configured, "
-    "ALWAYS prefer `run_smart_flow` to dispatch an entire multi-step UI workflow in ONE single turn "
-    "(e.g. open_chrome_tabs -> dismiss_popup -> locate_and_click('上传视频按钮', then_select_file='/path/a.mp4') -> "
-    "wait_until('作品标题输入框已出现') -> locate_and_fill('作品标题输入框', text=...) -> "
-    "locate_and_fill('正文描述输入框', text=..., hashtags=[...])). "
-    "Inside `run_smart_flow`, TypeSafe JEV (`jev-1.14.0`) locates UI boxes in ~200-500ms locally (even batching "
-    "multiple form fields into 1 screenshot!) and drives `HumanMoveMouse` with ZERO intermediate LLM vision waits! "
-    "2) KNOWN-COORDINATE MACROS (`run_batch`): When exact coordinates are already known from a screenshot, "
-    "use `run_batch` to execute all consecutive clicks, pastes, hashtags, and `select_file_dialog` in ONE turn. "
-    "3) PARALLEL TABS & 1-SECOND FILE PICKER: Use `open_chrome_tabs` ONCE to open all creator platform tabs "
-    "in parallel inside the user's daily Chrome, and ALWAYS use `select_file_dialog` (`Ctrl+L` path paste) "
-    "instead of visually browsing GTK file folders. "
-    "4) COORDINATE SCALING: `screenshot` defaults to 1280x800 (`detail='standard'`). Pass `(x, y)` as seen "
-    "in the screenshot; the server auto-scales to native desktop pixels (e.g. 2560x1600). Note: coordinates "
-    "returned by `jev_inspect` are ALREADY native desktop pixels (`coordinate_space='desktop'`). "
-    "5) SAFETY BOUNDARIES: NEVER attempt to solve, drag, or bypass CAPTCHAs, slider verifications, or "
-    "anti-bot challenges; stop and ask the user to complete verification manually. Stop before clicking final "
-    "'Publish' / 'Pay' / irreversible delete buttons unless the user explicitly asks to submit."
+    f"High-speed Linux X11 desktop automation powered by Local ONNX Screen DOM + TypeSafe JEV + HumanMoveMouse (v{__version__}). "
+    "SPEED BEST PRACTICES (CRITICAL — AVOID SLOW SCREENSHOT LOOPS): "
+    "1) PURE-TEXT SCREEN DOM (`get_screen_map` + `click_element`, ~0.5s, ZERO IMAGE TOKENS): "
+    "Whenever reading creator analytics tables or clicking labeled UI menus/tabs/buttons, call `get_screen_map()` "
+    "instead of `screenshot()`. It extracts all screen text, table rows, and `[#ID]` coordinates locally via ONNX RapidOCR "
+    "(~0.5s) so you can read metrics immediately or call `click_element(id)` (`screenshot_after=False`) with zero pixel-guessing "
+    "and zero 60s LLM image-thinking waits! "
+    "2) HYBRID AUTONOMOUS NAVIGATION (`jev_autopilot`): For unfamiliar multi-step navigation or data export, call "
+    "`jev_autopilot(goal=..., screenshot_after=False)`. Hybrid Screen DOM + TypeSafe JEV (`jev-1.14.0` `choice + box`) "
+    "autonomously clicks menus/sub-tabs/export buttons at ~0.8s/step locally, auto-confirms OS GTK `保存(S)` dialogs "
+    "(returning `downloaded_files` in `~/下载`), and returns the final `screen_map_rows` text table! "
+    "3) ZERO-ROUND-TRIP SEMANTIC PIPELINE (`run_smart_flow`): Batch multi-step creator uploads/forms or multi-tab "
+    "`extract_screen_map` + `click_element` + `locate_and_fill` workflows into ONE `run_smart_flow` call. "
+    "4) PARALLEL TABS & 1-SECOND FILE PICKER: Use `open_chrome_tabs` (pass `window_id` when multiple Chrome windows exist) "
+    "and ALWAYS use `select_file_dialog` (`Ctrl+L` path paste) instead of browsing GTK folders visually. "
+    "5) COORDINATE SCALING & SAFETY: `screenshot` defaults to 1280x800 (`detail='standard'`) with auto-scaling; "
+    "`get_screen_map` and `jev_inspect` return native desktop pixels (`coordinate_space='desktop'`). "
+    "NEVER attempt to solve, drag, or bypass CAPTCHAs/sliders; halt and ask the user. Stop before final "
+    "'Publish' / 'Pay' / irreversible delete buttons unless explicitly requested."
 )
 
 mcp = MCPServer(
@@ -587,10 +587,11 @@ def run_batch(
     detail: ScreenshotDetail = "standard",
 ) -> list[ImageContent | TextContent]:
     """
-    Execute an ordered sequence of coordinate/keyboard UI steps in ONE turn.
+    Execute an ordered sequence of coordinate, `[#ID]` Screen DOM, or keyboard UI steps in ONE turn.
 
-    Actions: "activate_window", "open_chrome_tabs", "switch_tab", "move_mouse", "click",
-    "drag", "scroll", "type_text", "add_hashtags", "press_key", "select_file_dialog", "wait".
+    Actions: "activate_window", "open_chrome_tabs", "switch_tab", "click_element", "fill_element",
+    "move_mouse", "click", "drag", "scroll", "type_text", "add_hashtags", "press_key",
+    "select_file_dialog", "wait".
     """
 
     def _run(call_seq: int) -> tuple[list[ImageContent | TextContent], dict[str, Any]]:
@@ -625,6 +626,132 @@ def run_batch(
         },
         _run,
         capture_error_shot=False,
+    )
+
+
+@mcp.tool()
+def get_screen_map(
+    detail: ScreenshotDetail = "standard",
+    query_filter: str | None = None,
+    extra_icon_targets: list[str] | None = None,
+    include_boxes: bool = False,
+) -> str:
+    """
+    Convert the live X11 screen into a compact, structured text map with `[#ID]` coordinates (~0.5s, ZERO image token cost!).
+
+    Instead of returning a heavy screenshot that takes 40-85s for the main LLM to squint at,
+    extracts all visible buttons, menus, tabs, and data-table rows locally via ONNX RapidOCR
+    (plus optional JEV `box` localization for unlabeled graphical `extra_icon_targets`),
+    assigns `#1..#N` IDs sorted in row-aligned reading order, and caches them for `click_element(id)`.
+    """
+
+    def _run(_seq: int) -> tuple[str, dict[str, Any]]:
+        frame = capture_native_pil()
+        extra_icons: list[dict[str, Any]] = []
+        jev_ms = 0
+        if extra_icon_targets:
+            t_specs = [
+                {"id": f"icon_{i}", "description": desc}
+                for i, desc in enumerate(extra_icon_targets)
+            ]
+            insp = JEV_CLIENT.inspect_desktop_frame(frame, targets=t_specs)
+            jev_ms = int(insp.get("jev_latency_ms", 0))
+            for t_val in (insp.get("targets") or {}).values():
+                if t_val.get("visible"):
+                    extra_icons.append(
+                        {
+                            "text": t_val["description"],
+                            "confidence": t_val["confidence"],
+                            "box": t_val["pixel_box"],
+                        }
+                    )
+
+        snap = extract_screen_dom(
+            frame,
+            detail=detail,
+            extra_icon_elements=extra_icons,
+            update_cache=True,
+        )
+        payload = format_screen_map_payload(
+            snap,
+            query_filter=query_filter,
+            include_boxes=include_boxes,
+        )
+        if jev_ms:
+            payload["jev_icon_latency_ms"] = jev_ms
+        return json.dumps(payload, ensure_ascii=False, indent=2), {
+            "ok": True,
+            "element_count": payload["element_count"],
+            "matched_count": payload["matched_count"],
+            "ocr_latency_ms": snap.ocr_ms,
+            "jev_icon_latency_ms": jev_ms,
+        }
+
+    return _invoke_with_telemetry(
+        "get_screen_map",
+        {
+            "detail": detail,
+            "query_filter": query_filter,
+            "extra_icon_targets": extra_icon_targets,
+        },
+        _run,
+        capture_error_shot=False,
+    )
+
+
+@mcp.tool()
+def click_element(
+    element_id: int,
+    button: Literal["left", "right", "middle"] = "left",
+    clicks: int = 1,
+    speed_factor: float = 2.6,
+    then_type_text: str | None = None,
+    clear_first: bool = True,
+    press_enter: bool = False,
+    hashtags: list[str] | None = None,
+    then_select_file: str | None = None,
+    refresh_map_after: bool = True,
+    screenshot_after: bool = False,
+    allow_final_submit: bool = False,
+) -> list[ImageContent | TextContent]:
+    """
+    Click (and optionally fill/upload/save) `[#element_id]` from `get_screen_map` via 2D Gaussian HumanMoveMouse!
+
+    - Zero pixel-guessing errors: lands inside `#element_id`'s exact native bounding box.
+    - When `refresh_map_after=True` and `screenshot_after=False` (default), returns the updated
+      structured text Screen Map in ~0.5s so the LLM can keep acting in pure text without 60s image waits!
+    """
+
+    def _run(_seq: int) -> tuple[list[ImageContent | TextContent], dict[str, Any]]:
+        res = actuate_screen_element(
+            element_id,
+            button=button,
+            clicks=clicks,
+            speed_factor=speed_factor,
+            then_type_text=then_type_text,
+            clear_first=clear_first,
+            press_enter=press_enter,
+            hashtags=hashtags,
+            then_select_file=then_select_file,
+            allow_final_submit=allow_final_submit,
+        )
+        if res.get("ok") and refresh_map_after:
+            time.sleep(0.45)
+            new_snap = extract_screen_dom()
+            res["updated_screen_map"] = format_screen_map_payload(new_snap)
+        return format_result(res, screenshot_after=screenshot_after, settle_ms=150), res
+
+    return _invoke_with_telemetry(
+        "click_element",
+        {
+            "element_id": element_id,
+            "button": button,
+            "clicks": clicks,
+            "has_text": then_type_text is not None,
+            "refresh_map_after": refresh_map_after,
+            "screenshot_after": screenshot_after,
+        },
+        _run,
     )
 
 
@@ -690,9 +817,13 @@ def run_smart_flow(
     Eliminates 20-45s per-step LLM screenshot thinking loops while preserving 100% zero-CDP physical X11 stealth!
     Consecutive `locate_and_fill` steps on the same form automatically share a SINGLE JEV screenshot call.
 
-    Semantic JEV actions supported in `steps` (any step may include `"optional": true` to continue on missing elements):
+    Semantic JEV & Screen DOM actions supported in `steps` (any step may include `"optional": true` to continue on missing elements):
+    - `{"action": "extract_screen_map", "label"?: "xhs_overview", "query_filter"?: "曝光 观看 点赞"}`
+      (Runs local ONNX RapidOCR in ~0.5s to return row-aligned text + `[#ID]`s without returning heavy images; set `screenshot_after=False` on `run_smart_flow` for pure-text multi-tab scraping!)
+    - `{"action": "click_element", "id": 14, "then_select_file"?: "/abs/a.mp4", "then_confirm_save"?: true}`
+    - `{"action": "fill_element", "id": 22, "text": "标题", "clear_first"?: true, "hashtags"?: ["话题1"]}`
     - `{"action": "autonomous_goal", "goal": "进入单篇作品数据明细列表，如有导出/下载表格按钮则点击并保存", "max_steps"?: 8}`
-      (JEV `choice + box` autonomously inspects the screen every ~0.6s and clicks menus/tabs/export/save locally without returning to the main LLM!)
+      (Hybrid Screen DOM + JEV `choice + box` autonomously inspects the screen every ~0.8s, picks exact `[#ID]` boxes or visual icons, and returns `screen_map_rows` + `downloaded_files`!)
     - `{"action": "dismiss_popup", "target"?: "遮挡弹窗的关闭按钮(×)或我知道了按钮"}` (clicks if visible, skips if absent)
     - `{"action": "wait_until", "condition": "作品标题输入框已出现", "timeout_ms"?: 12000, "poll_ms"?: 900}`
     - `{"action": "locate_and_click", "target": "上传视频按钮或导出数据按钮", "then_select_file"?: "/abs/path/video.mp4", "then_confirm_save"?: true, "optional"?: true}`
@@ -754,18 +885,19 @@ def jev_autopilot(
     window_id: int | None = None,
     window_title: str | None = None,
     speed_factor: float = 2.6,
-    screenshot_after: bool = True,
+    screenshot_after: bool = False,
     detail: ScreenshotDetail = "high",
     allow_final_submit: bool = False,
 ) -> list[ImageContent | TextContent]:
     """
-    Let TypeSafe JEV (`choice + box`) autonomously navigate the UI toward `goal` at ~0.6s/step locally!
+    Let Hybrid Screen DOM (`RapidOCR`) + TypeSafe JEV (`choice + box`) autonomously navigate toward `goal` locally!
 
-    Instead of guessing exact menu names (`笔记数据` vs `内容分析`, `导出数据` vs `下载表格`) and bouncing back
-    to the main LLM on every click, JEV inspects the live X11 screen in a local loop:
+    Instead of guessing exact menu names (`笔记数据` vs `内容分析`, `导出数据` vs `下载表格`) and bouncing screenshots
+    back to the main LLM on every click, inspects the live X11 screen in a local ~0.8s/step loop:
+    extracts exact `[#ID]` text boxes via ONNX RapidOCR + JEV visual boxes for unlabeled icons,
     dismisses popups, expands menus, switches sub-tabs, scrolls, clicks export/download, auto-confirms
-    OS GTK `保存(S)` file dialogs (returning `downloaded_files` in `~/下载`), and captures ONE crisp
-    final screenshot (`detail="high"`) once `goal` is complete!
+    OS GTK `保存(S)` file dialogs (returning `downloaded_files` in `~/下载`), and returns the final
+    structured text `screen_map_rows` directly (`screenshot_after=False` by default for zero LLM image latency!).
     """
 
     def _run(_seq: int) -> tuple[list[ImageContent | TextContent], dict[str, Any]]:

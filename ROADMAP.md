@@ -2,6 +2,11 @@
 
 ## Completed Milestones
 
+### v2.5.0 — Local ONNX Screen DOM (`RapidOCR`) + Hybrid JEV `choice + box` Universal Acceleration
+- Built `human_computer_use/screen_dom.py` (`get_screen_map` & `click_element` MCP tools, plus `extract_screen_map` / `click_element` / `fill_element` inside `run_smart_flow` & `run_batch`), converting live `2560x1600` X11 screens into row-aligned `[#1]..[#N]` structured text & data tables in ~0.5s locally via ONNX `RapidOCR` (stdout-guarded for MCP `stdio` safety).
+- Eliminated `30–90s` main-LLM screenshot reasoning turns when reading creator analytics tables or navigating desktop/web UIs (`screenshot_after=False` default on `click_element` and `jev_autopilot`, returning `screen_map_rows` in pure text).
+- Fused `RapidOCR` `[#ID]` candidates directly into `JevClient.decide_autonomous_step` (`dom_pick` `choice`) and `select_element_from_dom` so labeled UI clicks use pixel-exact OCR bounding boxes while unlabeled icons seamlessly fall back to JEV vision `box` + Pass-2 zoom refinement.
+
 ### v2.4.0 — JEV Autonomous `choice + box` Autopilot & Creator Export Resilience
 - Added `decide_autonomous_step` (`choice + box` speculative fan-out) and `jev_autopilot` / `autonomous_goal` loop so JEV drives unfamiliar multi-step menus (`内容分析` / `单篇视频` / `下载表格`) locally at ~0.6s/step with zero mid-flow bounces back to the main LLM.
 - Upgraded `inspect_desktop_frame` to functional synonym matching by default (`笔记数据` <-> `内容分析`, `导出数据` <-> `下载表格`).

@@ -14,11 +14,12 @@ This repository implements **`human-computer-use`**, a high-speed human-trajecto
   - `logger.py`: Dual-channel rotating logging (`logs/server.log` + structured `logs/actions.jsonl` + `logs/error_shots/`).
   - `x11_driver.py`: Persistent `python-xlib` (`XTEST`) pointer & staggered keyboard chord control with auto-reconnect, `HumanMoveMouse` (`PCA + GMM`) trajectory pacing, `(0, 0)` physical fail-safe, inertial wheel scrolling, `mss` screenshots, and coordinate scaling.
   - `human_kinematics.py`: 2D truncated-Gaussian bounding-box landing, log-normal physiological micro-timing, staggered modifier-chord profiles, and damped multi-stroke scroll planning.
-  - `desktop_ops.py`: Window discovery/focus (`wmctrl`/`xdotool`), clipboard UTF-8 paste (`xclip`), safe GTK/Portal file-chooser automation (`select_file_dialog`), Chrome tab concurrency, and `#hashtag` confirmation.
-  - `jev_client.py`: TypeSafe JEV (`POST https://api.typesafe.ai/v1/systemone`, `jev-1.14.0`) multimodal client with `[280..1568]` image compliance, `noul + box` parallel fan-out, Pass-2 native-resolution zoom refinement, CAPTCHA/login-wall detection, and `SiteMemoryStore` (`logs/site_memory.json`).
-  - `smart_flow.py`: Closed-loop System-1 JEV + `HumanMoveMouse` semantic pipeline executor (`run_smart_flow`) with same-screen multi-field batching and final-publish guardrails.
-  - `batch.py`: Single-turn multi-step `run_batch` execution engine with per-step telemetry and error snapshots.
-  - `mcp_server.py`: `MCPServer` instance and all tool wrappers.
+  - `desktop_ops.py`: Window discovery/focus (`wmctrl`/`xdotool`), clipboard UTF-8 paste (`xclip`), safe GTK/Portal file-chooser automation (`select_file_dialog`), OS GTK save-dialog auto-confirm (`confirm_save_dialog_impl`), Chrome tab concurrency, and `#hashtag` confirmation.
+  - `screen_dom.py`: Local ONNX `RapidOCR` Screen DOM extractor (`extract_screen_dom`, `group_elements_into_rows`) converting `2560x1600` X11 frames into row-aligned `[#ID]` text & table maps (~0.5s, stdout-guarded, zero image tokens).
+  - `jev_client.py`: TypeSafe JEV (`POST https://api.typesafe.ai/v1/systemone`, `jev-1.14.0`) multimodal client with `[280..1568]` image compliance, `noul + choice + box` parallel fan-out, Screen DOM `choice` fusion, Pass-2 native-resolution zoom refinement, CAPTCHA/login-wall detection, and `SiteMemoryStore` (`logs/site_memory.json`).
+  - `smart_flow.py`: Closed-loop Hybrid Screen DOM + System-1 JEV + `HumanMoveMouse` semantic pipeline & autonomous goal executor (`run_smart_flow`, `jev_autopilot`, `click_element`) with same-screen multi-field batching and final-publish guardrails.
+  - `batch.py`: Single-turn multi-step `run_batch` execution engine (including `click_element` / `fill_element`) with per-step telemetry and error snapshots.
+  - `mcp_server.py`: `MCPServer` instance and all 21 tool wrappers.
 - `scripts/`:
   - `doctor.py`: Non-intrusive X11, JEV key, binary, trajectory, and MCP config health check.
   - `test_jev_vision.py`: Live X11 desktop JEV bounding-box benchmark (saves annotated preview to `logs/jev_last_preview.jpg` without moving cursor).

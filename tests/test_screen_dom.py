@@ -1,0 +1,263 @@
+"""Unit tests for Local ONNX Screen DOM (`RapidOCR`), `[#ID]` element actuation, and JEV DOM fusion."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import httpx2 as httpx
+from PIL import Image as PILImage, ImageDraw
+
+from human_computer_use import batch, screen_dom, smart_flow
+from human_computer_use.config import Settings
+from human_computer_use.jev_client import JevClient
+from human_computer_use.logger import TelemetryLogger
+
+
+def _make_test_settings(tmp_path: Path) -> Settings:
+    (tmp_path / ".env").write_text("TYPESAFE_API_KEY=ts_test_dummy_key_dom\n", encoding="utf-8")
+    return Settings(
+        project_root=tmp_path,
+        log_dir=tmp_path / "logs",
+    )
+
+
+def test_group_elements_into_rows_orders_tables_cleanly() -> None:
+    raw = [
+        {"text": "下载表格", "kind": "text", "confidence": 0.99, "box": {"left": 2100, "top": 202, "right": 2220, "bottom": 236}},
+        {"text": "单篇发表", "kind": "text", "confidence": 0.98, "box": {"left": 380, "top": 198, "right": 490, "bottom": 234}},
+        {"text": "播放量", "kind": "text", "confidence": 0.97, "box": {"left": 1100, "top": 310, "right": 1190, "bottom": 340}},
+        {"text": "作品名称", "kind": "text", "confidence": 0.99, "box": {"left": 380, "top": 312, "right": 490, "bottom": 342}},
+        {"text": "关闭弹窗按钮", "kind": "icon", "confidence": 0.91, "box": {"left": 2400, "top": 200, "right": 2436, "bottom": 236}},
+    ]
+    elements, rows_text = screen_dom.group_elements_into_rows(raw)
+    assert [e.id for e in elements] == [1, 2, 3, 4, 5]
+    assert [e.text for e in elements] == [
+        "单篇发表",
+        "下载表格",
+        "关闭弹窗按钮",
+        "作品名称",
+        "播放量",
+    ]
+    lines = rows_text.splitlines()
+    assert len(lines) == 2
+    assert "[#1] 单篇发表" in lines[0] and "[#2] 下载表格" in lines[0] and "[ICON] 关闭弹窗按钮" in lines[0]
+    assert "[#4] 作品名称" in lines[1] and "[#5] 播放量" in lines[1]
+
+
+def test_extract_screen_dom_stdout_safety_and_coordinate_unscaling(capsys) -> None:
+    img = PILImage.new("RGB", (2560, 1600), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    draw.text((400, 300), "EXPORT CSV 12345", fill=(0, 0, 0))
+
+    snap = screen_dom.extract_screen_dom(img, detail="standard", update_cache=True)
+    captured = capsys.readouterr()
+    # Critical MCP stdio invariant: RapidOCR init & inference must NEVER leak a single byte to stdout
+    assert captured.out == ""
+    assert snap.desktop_width == 2560
+    assert snap.desktop_height == 1600
+    assert screen_dom.get_cached_screen_map() is snap
+    assert len(snap.elements) >= 1
+    first = snap.elements[0]
+    assert "EXPORT" in first.text.upper() or "12345" in first.text
+    assert 350 <= first.box["left"] <= 550
+    assert 260 <= first.box["top"] <= 360
+
+
+def test_click_and_fill_element_via_smart_flow_and_batch_with_submit_guard(
+    tmp_path: Path, monkeypatch
+) -> None:
+    settings = _make_test_settings(tmp_path)
+    tlog = TelemetryLogger(settings)
+
+    # Seed a deterministic ScreenMapSnapshot in cache
+    raw_items = [
+        {"text": "内容分析", "box": {"left": 100, "top": 400, "right": 240, "bottom": 450}, "confidence": 0.99},
+        {"text": "填写标题", "box": {"left": 600, "top": 520, "right": 1200, "bottom": 580}, "confidence": 0.98},
+        {"text": "立即发布", "box": {"left": 700, "top": 1300, "right": 900, "bottom": 1360}, "confidence": 0.99},
+    ]
+    els, rows_txt = screen_dom.group_elements_into_rows(raw_items)
+    snap = screen_dom.ScreenMapSnapshot(
+        snapshot_id="dom-test-1",
+        created_mono=1.0,
+        desktop_width=2560,
+        desktop_height=1600,
+        ocr_ms=12,
+        elements=els,
+        rows_text=rows_txt,
+    )
+    monkeypatch.setattr(screen_dom, "LAST_SCREEN_MAP", snap)
+
+    glides: list[tuple[int, int]] = []
+    typed: list[str] = []
+    monkeypatch.setattr(
+        smart_flow,
+        "xlib_glide",
+        lambda x, y, speed_factor=2.6: (
+            glides.append((x, y))
+            or {"from": {"x": 50, "y": 50}, "to": {"x": x, "y": y}, "duration_ms": 10}
+        ),
+    )
+    monkeypatch.setattr(smart_flow, "xlib_button_click", lambda button="left", clicks=1: None)
+    monkeypatch.setattr(
+        smart_flow,
+        "type_text_impl",
+        lambda text, method="paste", clear_first=True, press_enter=False: (
+            typed.append(text) or {"ok": True, "length": len(text)}
+        ),
+    )
+
+    # 1) Click #1 via batch + Fill #2 via smart_flow
+    b_res = batch.execute_batch_steps([{"action": "click_element", "id": 1}], telemetry=tlog)
+    assert b_res["ok"] is True
+    assert 100 <= glides[0][0] <= 240 and 400 <= glides[0][1] <= 450
+
+    sf_res = smart_flow.execute_smart_flow(
+        [{"action": "fill_element", "id": 2, "text": "高拟人自动化测试标题"}],
+        telemetry=tlog,
+    )
+    assert sf_res["ok"] is True
+    assert typed == ["高拟人自动化测试标题"]
+    assert 600 <= glides[1][0] <= 1200 and 520 <= glides[1][1] <= 580
+
+    # 2) Clicking #3 ("立即发布") must be blocked by final-submit guard when allow_final_submit=False
+    guard_res = smart_flow.actuate_screen_element(3, allow_final_submit=False)
+    assert guard_res["ok"] is False
+    assert guard_res["halted_reason"] == "final_submit_guarded"
+
+
+def test_jev_dom_choice_and_hybrid_autopilot_prefers_ocr_box(
+    tmp_path: Path, monkeypatch
+) -> None:
+    settings = _make_test_settings(tmp_path)
+    tlog = TelemetryLogger(settings)
+
+    els, rows_txt = screen_dom.group_elements_into_rows(
+        [
+            {"text": "首页概览", "box": {"left": 80, "top": 200, "right": 200, "bottom": 240}},
+            {"text": "下载表格", "box": {"left": 2120, "top": 280, "right": 2260, "bottom": 324}},
+        ]
+    )
+    fake_snap = screen_dom.ScreenMapSnapshot(
+        snapshot_id="dom-hybrid",
+        created_mono=1.0,
+        desktop_width=2560,
+        desktop_height=1600,
+        ocr_ms=15,
+        elements=els,
+        rows_text=rows_txt,
+    )
+
+    calls = 0
+
+    def _hybrid_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        body = req.read().decode("utf-8", errors="ignore")
+        if '"dom_pick"' in body and calls == 1:
+            assert '"el_2"' in body
+            return httpx.Response(
+                200,
+                json={
+                    "model": "jev-1.14.0",
+                    "answers": {
+                        "__safety_wall": {"type": "noul", "noul": 0.01},
+                        "decision": {"type": "choice", "choice": "click_next_ui", "confidence": 0.95},
+                        "dom_pick": {"type": "choice", "choice": "el_2", "confidence": 0.96},
+                        # Intentionally inaccurate visual box to verify OCR pixel_box wins!
+                        "next_ui_box": {
+                            "type": "box",
+                            "box": {"left": 0.10, "top": 0.10, "right": 0.15, "bottom": 0.15},
+                            "confidence": 0.55,
+                        },
+                        "popup_close_box": {
+                            "type": "box",
+                            "box": {"left": 0.5, "top": 0.5, "right": 0.6, "bottom": 0.6},
+                            "confidence": 0.1,
+                        },
+                        "confirm_box": {
+                            "type": "box",
+                            "box": {"left": 0.5, "top": 0.5, "right": 0.6, "bottom": 0.6},
+                            "confidence": 0.1,
+                        },
+                    },
+                },
+            )
+        if '"pick"' in body and '"target_to_click"' in body:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "jev-1.14.0",
+                    "answers": {
+                        "pick": {"type": "choice", "choice": "el_2", "confidence": 0.94}
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "jev-1.14.0",
+                "answers": {
+                    "__safety_wall": {"type": "noul", "noul": 0.01},
+                    "decision": {"type": "choice", "choice": "goal_complete", "confidence": 0.99},
+                    "dom_pick": {"type": "choice", "choice": "__none__", "confidence": 0.90},
+                    "next_ui_box": {
+                        "type": "box",
+                        "box": {"left": 0.1, "top": 0.1, "right": 0.2, "bottom": 0.2},
+                        "confidence": 0.1,
+                    },
+                    "popup_close_box": {
+                        "type": "box",
+                        "box": {"left": 0.1, "top": 0.1, "right": 0.2, "bottom": 0.2},
+                        "confidence": 0.1,
+                    },
+                    "confirm_box": {
+                        "type": "box",
+                        "box": {"left": 0.1, "top": 0.1, "right": 0.2, "bottom": 0.2},
+                        "confidence": 0.1,
+                    },
+                },
+            },
+        )
+
+    jev = JevClient(
+        settings=settings,
+        telemetry=tlog,
+        http_client=httpx.Client(transport=httpx.MockTransport(_hybrid_handler)),
+    )
+
+    # Test text-only select_element_from_dom
+    picked = jev.select_element_from_dom(els, target_description="导出或下载数据按钮")
+    assert picked is not None
+    assert picked["element"].id == 2
+    assert picked["element"].text == "下载表格"
+
+    # Test hybrid autonomous loop using RapidOCR's exact pixel_box (x in 2120..2260, y in 280..324)
+    calls = 0
+    clicked_pts: list[tuple[int, int]] = []
+    monkeypatch.setattr(smart_flow, "extract_screen_dom", lambda frame=None, **kw: fake_snap)
+    monkeypatch.setattr(smart_flow, "list_windows_data", lambda: {"active_window_id": 1, "windows": []})
+    monkeypatch.setattr(
+        smart_flow,
+        "xlib_glide",
+        lambda x, y, speed_factor=2.6: (
+            clicked_pts.append((x, y))
+            or {"from": {"x": 500, "y": 500}, "to": {"x": x, "y": y}, "duration_ms": 12}
+        ),
+    )
+    monkeypatch.setattr(smart_flow, "xlib_button_click", lambda button="left", clicks=1: None)
+
+    loop_res = smart_flow.execute_autonomous_goal_loop(
+        "点击导出或下载表格按钮",
+        max_steps=4,
+        settle_ms=250,
+        jev_client=jev,
+        frame_provider=lambda: PILImage.new("RGB", (2560, 1600)),
+    )
+    assert loop_res["ok"] is True
+    assert loop_res["status"] == "goal_complete"
+    assert "screen_map_rows" in loop_res
+    assert "[#2] 下载表格" in loop_res["screen_map_rows"]
+    assert len(clicked_pts) == 1
+    assert 2120 <= clicked_pts[0][0] <= 2260
+    assert 280 <= clicked_pts[0][1] <= 324
+    assert loop_res["sub_steps"][0]["matched_element_id"] == 2

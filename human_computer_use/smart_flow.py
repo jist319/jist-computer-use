@@ -38,6 +38,7 @@ from .human_kinematics import (
 )
 from .jev_client import JEV_CLIENT, SITE_MEMORY, JevClient, SiteMemoryStore, capture_native_pil
 from .logger import TELEMETRY, TelemetryLogger
+from .screen_dom import extract_screen_dom, format_screen_map_payload, get_cached_screen_map
 from .x11_driver import (
     CoordinateSpace,
     FailSafeTriggeredError,
@@ -212,6 +213,68 @@ def _actuate_located_step(
     return out
 
 
+def actuate_screen_element(
+    element_id: int,
+    *,
+    button: str = "left",
+    clicks: int = 1,
+    speed_factor: float = SETTINGS.default_speed_factor,
+    then_type_text: str | None = None,
+    clear_first: bool = True,
+    press_enter: bool = False,
+    hashtags: list[str] | None = None,
+    then_select_file: str | None = None,
+    then_confirm_save: bool | None = None,
+    allow_final_submit: bool = False,
+) -> dict[str, Any]:
+    """Click (and optionally fill/upload/save) an element `#ID` from the latest Screen DOM."""
+    snap = get_cached_screen_map()
+    if snap is None:
+        return {
+            "ok": False,
+            "action": "click_element",
+            "error": "No Screen DOM cached yet. Call `get_screen_map` (or `extract_screen_map`) first.",
+        }
+    el = snap.get_element(int(element_id))
+    if el is None:
+        return {
+            "ok": False,
+            "action": "click_element",
+            "error": f"Element #{element_id} not found in latest Screen DOM (1..{len(snap.elements)}).",
+        }
+    if not allow_final_submit and _is_guarded_submit_target(el.text):
+        return {
+            "ok": False,
+            "action": "click_element",
+            "halted_reason": "final_submit_guarded",
+            "error": (
+                f"Stopped before final submit/publish element #{el.id} `{el.text}` "
+                "(allow_final_submit=False)."
+            ),
+        }
+
+    step_like: dict[str, Any] = {
+        "action": "locate_and_fill"
+        if (then_type_text is not None or hashtags)
+        else "locate_and_click",
+        "target": f"#{el.id} {el.text}",
+        "button": button,
+        "clicks": clicks,
+        "speed_factor": speed_factor,
+        "text": then_type_text or "",
+        "clear_first": clear_first,
+        "press_enter": press_enter,
+        "hashtags": hashtags or [],
+        "then_select_file": then_select_file,
+        "then_confirm_save": then_confirm_save,
+    }
+    landing = sample_box_landing_point(el.box, snap.desktop_width, snap.desktop_height)
+    res = _actuate_located_step(step_like, landing, "screen_dom_gauss", speed_factor)
+    res["element_id"] = el.id
+    res["element_text"] = el.text
+    return res
+
+
 def execute_autonomous_goal_loop(
     goal: str,
     *,
@@ -220,10 +283,12 @@ def execute_autonomous_goal_loop(
     speed_factor: float = SETTINGS.default_speed_factor,
     min_box_confidence: float | None = None,
     allow_final_submit: bool = False,
+    use_screen_dom: bool = True,
+    include_final_map: bool = True,
     jev_client: JevClient = JEV_CLIENT,
     frame_provider=capture_native_pil,
 ) -> dict[str, Any]:
-    """Run a local JEV `choice + box` autonomous decision loop without bouncing to the main LLM."""
+    """Run a local Hybrid (Screen DOM + JEV `choice + box`) autonomous loop."""
     conf_thresh = (
         min_box_confidence if min_box_confidence is not None else SETTINGS.jev_min_box_confidence
     )
@@ -259,10 +324,12 @@ def execute_autonomous_goal_loop(
 
         frame = frame_provider()
         dw, dh = frame.size
+        dom_snap = extract_screen_dom(frame) if use_screen_dom else None
         dec = jev_client.decide_autonomous_step(
             frame,
             goal=goal,
             recent_actions=recent_actions[-6:],
+            dom_elements=(dom_snap.elements if dom_snap is not None else None),
             allow_final_submit=allow_final_submit,
         )
         jev_calls += 1
@@ -296,7 +363,7 @@ def execute_autonomous_goal_loop(
                     "jev_latency_ms": dec["jev_latency_ms"],
                 }
             )
-            return {
+            out_complete: dict[str, Any] = {
                 "ok": True,
                 "action": "autonomous_goal",
                 "status": "goal_complete",
@@ -307,6 +374,9 @@ def execute_autonomous_goal_loop(
                 "downloaded_files": detect_recent_downloads(t_epoch_start),
                 "duration_ms": round((time.perf_counter() - t0) * 1000),
             }
+            if include_final_map and dom_snap is not None:
+                out_complete["screen_map_rows"] = dom_snap.rows_text
+            return out_complete
 
         if choice == "cannot_proceed":
             trace.append(
@@ -397,26 +467,33 @@ def execute_autonomous_goal_loop(
                 post_wins = list_windows_data().get("windows") or []
             except Exception:
                 post_wins = []
+            label_note = (
+                f" [#{t_info['matched_element_id']} \"{t_info['matched_text']}\"]"
+                if t_info.get("matched_text")
+                else ""
+            )
             if any(is_file_picker_window(w) for w in post_wins):
                 sv = confirm_save_dialog_impl(
                     wait_for_dialog_ms=800, since_epoch=t_before_click
                 )
                 dl_files = sv.get("downloaded_files", [])
                 recent_actions.append(
-                    f"sub_step {sub_idx + 1}: {choice} at ({landing['x']}, {landing['y']}) "
+                    f"sub_step {sub_idx + 1}: {choice}{label_note} at ({landing['x']}, {landing['y']}) "
                     "and confirmed OS file-save dialog (file saved)"
                 )
             else:
                 dl_files = detect_recent_downloads(t_before_click)
                 dl_note = f" (downloaded {len(dl_files)} file)" if dl_files else ""
                 recent_actions.append(
-                    f"sub_step {sub_idx + 1}: {choice} at ({landing['x']}, {landing['y']}){dl_note}"
+                    f"sub_step {sub_idx + 1}: {choice}{label_note} at ({landing['x']}, {landing['y']}){dl_note}"
                 )
 
             trace.append(
                 {
                     "sub_step": sub_idx,
                     "decision": choice,
+                    "matched_element_id": t_info.get("matched_element_id"),
+                    "matched_text": t_info.get("matched_text"),
                     "clicked_at": glide["to"],
                     "box_confidence": t_info["confidence"],
                     "jev_latency_ms": dec["jev_latency_ms"],
@@ -424,7 +501,7 @@ def execute_autonomous_goal_loop(
                 }
             )
 
-    return {
+    out_max: dict[str, Any] = {
         "ok": True,
         "action": "autonomous_goal",
         "status": "max_steps_reached",
@@ -435,6 +512,12 @@ def execute_autonomous_goal_loop(
         "downloaded_files": detect_recent_downloads(t_epoch_start),
         "duration_ms": round((time.perf_counter() - t0) * 1000),
     }
+    if include_final_map and use_screen_dom:
+        try:
+            out_max["screen_map_rows"] = extract_screen_dom(frame_provider()).rows_text
+        except Exception:
+            pass
+    return out_max
 
 
 def execute_smart_flow(
@@ -788,11 +871,49 @@ def execute_smart_flow(
                     speed_factor=step_speed,
                     min_box_confidence=conf_thresh,
                     allow_final_submit=allow_final_submit,
+                    use_screen_dom=bool(step.get("use_screen_dom", True)),
+                    include_final_map=bool(step.get("include_final_map", True)),
                     jev_client=jev_client,
                     frame_provider=frame_provider,
                 )
                 total_jev_calls += int(r.get("jev_calls", 0))
                 total_jev_ms += int(r.get("jev_total_ms", 0))
+
+            elif act == "extract_screen_map":
+                frame = frame_provider()
+                snap = extract_screen_dom(
+                    frame,
+                    detail=step.get("detail", "standard"),
+                    region=step.get("region"),
+                )
+                r = format_screen_map_payload(
+                    snap,
+                    query_filter=step.get("query_filter"),
+                    include_boxes=bool(step.get("include_boxes", False)),
+                )
+                r["action"] = "extract_screen_map"
+                if step.get("label"):
+                    r["label"] = str(step["label"])
+
+            elif act in ("click_element", "fill_element"):
+                elem_id = int(step.get("id") if step.get("id") is not None else step["element_id"])
+                r = actuate_screen_element(
+                    elem_id,
+                    button=str(step.get("button", "left")),
+                    clicks=int(step.get("clicks", 1)),
+                    speed_factor=step_speed,
+                    then_type_text=(
+                        str(step["text"])
+                        if "text" in step
+                        else step.get("then_type_text")
+                    ),
+                    clear_first=bool(step.get("clear_first", True)),
+                    press_enter=bool(step.get("press_enter", False)),
+                    hashtags=step.get("hashtags"),
+                    then_select_file=step.get("then_select_file"),
+                    then_confirm_save=step.get("then_confirm_save"),
+                    allow_final_submit=allow_final_submit,
+                )
 
             elif act == "confirm_save_dialog":
                 r = confirm_save_dialog_impl(
