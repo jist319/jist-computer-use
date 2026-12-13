@@ -12,8 +12,6 @@ Converts raw X11 desktop screenshots into a compact, LLM-friendly structured map
 
 from __future__ import annotations
 
-import contextlib
-import io
 import re
 import threading
 import time
@@ -39,41 +37,46 @@ _APP_MENU_TOKEN_RE = re.compile(
 
 
 def _get_ocr_engine() -> Any:
-    """Thread-safe lazy-init singleton RapidOCR engine with stdout guard for MCP stdio safety."""
+    """Thread-safe lazy-init singleton RapidOCR engine (zero stdout output, MCP stdio safe)."""
     global _OCR_ENGINE
     if _OCR_ENGINE is None:
         with _OCR_LOCK:
             if _OCR_ENGINE is None:
-                with contextlib.redirect_stdout(io.StringIO()):
-                    from rapidocr_onnxruntime import RapidOCR
+                from rapidocr_onnxruntime import RapidOCR
 
-                    _OCR_ENGINE = RapidOCR(
-                        print_verbose=False,
-                        use_cls=False,
-                        intra_op_num_threads=8,
-                        inter_op_num_threads=2,
-                        det_limit_side_len=736,
-                        rec_batch_num=6,
-                    )
+                _OCR_ENGINE = RapidOCR(
+                    print_verbose=False,
+                    use_cls=False,
+                    intra_op_num_threads=8,
+                    inter_op_num_threads=2,
+                    det_limit_side_len=736,
+                    rec_batch_num=6,
+                )
     return _OCR_ENGINE
 
 
 def prewarm_screen_dom(background: bool = True) -> None:
-    """Pre-load ONNX RapidOCR models and thread-pool so the first `get_screen_map` has 0s cold-start."""
+    """Pre-load ONNX RapidOCR models and thread-pool so the first `get_screen_map` has 0s cold-start.
 
-    def _warm() -> None:
+    NOTE: Never mutate process-global `sys.stdout` (e.g. via `contextlib.redirect_stdout`)
+    from a background thread, because `mcp.server.stdio.stdio_server` claims `sys.stdout`
+    on startup and expects its underlying binary `.buffer` / file descriptor to remain intact.
+    """
+
+    def _warm(delay_s: float) -> None:
+        if delay_s > 0:
+            time.sleep(delay_s)
         try:
             ocr = _get_ocr_engine()
             dummy = np.full((32, 96, 3), 255, dtype=np.uint8)
-            with contextlib.redirect_stdout(io.StringIO()):
-                ocr(dummy, use_cls=False)
+            ocr(dummy, use_cls=False)
         except Exception as exc:
             TELEMETRY.debug("ScreenDOM prewarm skipped: %s", exc)
 
     if background:
-        threading.Thread(target=_warm, name="hcu-ocr-prewarm", daemon=True).start()
+        threading.Thread(target=_warm, args=(0.25,), name="hcu-ocr-prewarm", daemon=True).start()
     else:
-        _warm()
+        _warm(0.0)
 
 
 @dataclass(frozen=True)
@@ -372,8 +375,7 @@ def extract_screen_dom(
     ocr = _get_ocr_engine()
     t0 = time.perf_counter()
     arr = np.asarray(ocr_img.convert("RGB"))
-    with contextlib.redirect_stdout(io.StringIO()):
-        raw_ocr, _ = ocr(arr, use_cls=False)
+    raw_ocr, _ = ocr(arr, use_cls=False)
     ocr_ms = round((time.perf_counter() - t0) * 1000)
 
     inv_scale = 1.0 / scale

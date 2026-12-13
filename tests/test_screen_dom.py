@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 from pathlib import Path
 
 import httpx2 as httpx
@@ -184,6 +187,40 @@ def test_expand_compound_horizontal_nav_tabs_and_menus_accurately(capsys) -> Non
 
     # 4) Single-pipe date document title lower on screen remains intact
     assert "2026-07-10|小暑养心：" in by_text
+
+
+def test_mcp_stdio_initialize_handshake_succeeds_with_background_prewarm() -> None:
+    """Spawn real `server.py` over stdio pipes and verify JSON-RPC `initialize` succeeds."""
+    server_py = Path(__file__).resolve().parent.parent / "server.py"
+    init_req = (
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest-stdio-check", "version": "1.0.0"},
+                },
+            }
+        )
+        + "\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, str(server_py)],
+        input=init_req,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 0, f"server.py exited {proc.returncode}: {proc.stderr}"
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    assert len(lines) >= 1, f"Expected JSON-RPC initialize reply, stderr={proc.stderr}"
+    resp = json.loads(lines[0])
+    assert resp["id"] == 1
+    assert resp["result"]["serverInfo"]["name"] == "human-computer-use"
 
 
 def test_jev_dom_choice_and_hybrid_autopilot_prefers_ocr_box(
