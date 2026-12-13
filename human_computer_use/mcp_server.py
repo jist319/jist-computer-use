@@ -28,7 +28,7 @@ from .desktop_ops import (
 from .human_kinematics import aim_settle_delay_s, jitter_target_point
 from .jev_client import JEV_CLIENT, capture_native_pil
 from .logger import TELEMETRY, read_action_records, summarize_action_records
-from .smart_flow import execute_smart_flow
+from .smart_flow import execute_autonomous_goal_loop, execute_smart_flow
 from .x11_driver import (
     CoordinateSpace,
     ScreenshotDetail,
@@ -275,17 +275,32 @@ def open_chrome_tabs(
     urls: list[str],
     activate: bool = True,
     wait_ms: int = 1200,
+    window_id: int | None = None,
+    window_title: str | None = None,
     screenshot_after: bool = True,
 ) -> list[ImageContent | TextContent]:
-    """Open multiple URLs concurrently in the user's running daily Chrome (ideal for parallel multi-platform uploads)."""
+    """Open multiple URLs concurrently in the user's running daily Chrome (locks onto target Chrome window_id/title when multiple Chrome windows exist)."""
 
     def _run(_seq: int) -> tuple[list[ImageContent | TextContent], dict[str, Any]]:
-        res = open_chrome_tabs_impl(urls=urls, activate=activate, wait_ms=wait_ms)
+        res = open_chrome_tabs_impl(
+            urls=urls,
+            activate=activate,
+            wait_ms=wait_ms,
+            window_id=window_id,
+            window_title=window_title,
+        )
         return format_result(res, screenshot_after=screenshot_after, settle_ms=150), res
 
     return _invoke_with_telemetry(
         "open_chrome_tabs",
-        {"urls": urls, "activate": activate, "wait_ms": wait_ms, "screenshot_after": screenshot_after},
+        {
+            "urls": urls,
+            "activate": activate,
+            "wait_ms": wait_ms,
+            "window_id": window_id,
+            "window_title": window_title,
+            "screenshot_after": screenshot_after,
+        },
         _run,
     )
 
@@ -675,11 +690,15 @@ def run_smart_flow(
     Eliminates 20-45s per-step LLM screenshot thinking loops while preserving 100% zero-CDP physical X11 stealth!
     Consecutive `locate_and_fill` steps on the same form automatically share a SINGLE JEV screenshot call.
 
-    Semantic JEV actions supported in `steps`:
+    Semantic JEV actions supported in `steps` (any step may include `"optional": true` to continue on missing elements):
+    - `{"action": "autonomous_goal", "goal": "进入单篇作品数据明细列表，如有导出/下载表格按钮则点击并保存", "max_steps"?: 8}`
+      (JEV `choice + box` autonomously inspects the screen every ~0.6s and clicks menus/tabs/export/save locally without returning to the main LLM!)
     - `{"action": "dismiss_popup", "target"?: "遮挡弹窗的关闭按钮(×)或我知道了按钮"}` (clicks if visible, skips if absent)
     - `{"action": "wait_until", "condition": "作品标题输入框已出现", "timeout_ms"?: 12000, "poll_ms"?: 900}`
-    - `{"action": "locate_and_click", "target": "上传视频按钮", "target_id"?: "upload_btn", "then_select_file"?: "/abs/path/video.mp4"}`
+    - `{"action": "locate_and_click", "target": "上传视频按钮或导出数据按钮", "then_select_file"?: "/abs/path/video.mp4", "then_confirm_save"?: true, "optional"?: true}`
+      (Matches functional synonyms automatically, e.g. `导出数据` <-> `下载表格`, `笔记数据` <-> `内容分析`, and auto-confirms OS GTK save dialogs!)
     - `{"action": "locate_and_fill", "target": "作品标题输入框", "target_id"?: "title_input", "text": "标题", "clear_first"?: true, "hashtags"?: ["话题1", "话题2"]}`
+    - `{"action": "confirm_save_dialog", "wait_for_dialog_ms"?: 1800}` (presses Return on OS GTK file-save dialog & reports saved file path in `~/下载`)
 
     Also accepts all deterministic actions in the same list:
     `"open_chrome_tabs"`, `"switch_tab"`, `"activate_window"`, `"click"`, `"move_mouse"`,
@@ -722,6 +741,67 @@ def run_smart_flow(
             "step_count": len(steps),
             "actions": [s.get("action") for s in steps],
             "allow_final_submit": allow_final_submit,
+        },
+        _run,
+        capture_error_shot=False,
+    )
+
+
+@mcp.tool()
+def jev_autopilot(
+    goal: str,
+    max_steps: int = 8,
+    window_id: int | None = None,
+    window_title: str | None = None,
+    speed_factor: float = 2.6,
+    screenshot_after: bool = True,
+    detail: ScreenshotDetail = "high",
+    allow_final_submit: bool = False,
+) -> list[ImageContent | TextContent]:
+    """
+    Let TypeSafe JEV (`choice + box`) autonomously navigate the UI toward `goal` at ~0.6s/step locally!
+
+    Instead of guessing exact menu names (`笔记数据` vs `内容分析`, `导出数据` vs `下载表格`) and bouncing back
+    to the main LLM on every click, JEV inspects the live X11 screen in a local loop:
+    dismisses popups, expands menus, switches sub-tabs, scrolls, clicks export/download, auto-confirms
+    OS GTK `保存(S)` file dialogs (returning `downloaded_files` in `~/下载`), and captures ONE crisp
+    final screenshot (`detail="high"`) once `goal` is complete!
+    """
+
+    def _run(_seq: int) -> tuple[list[ImageContent | TextContent], dict[str, Any]]:
+        if window_id is not None or window_title is not None:
+            activate_window_impl(window_id=window_id, title=window_title)
+            time.sleep(0.2)
+        payload = execute_autonomous_goal_loop(
+            goal=goal,
+            max_steps=max_steps,
+            speed_factor=speed_factor,
+            allow_final_submit=allow_final_submit,
+        )
+        out = format_result(
+            payload,
+            screenshot_after=screenshot_after,
+            settle_ms=200,
+            detail=detail,
+        )
+        summary = {
+            "ok": payload["ok"],
+            "status": payload.get("status"),
+            "jev_calls": payload.get("jev_calls"),
+            "jev_total_ms": payload.get("jev_total_ms"),
+            "sub_steps": len(payload.get("sub_steps") or []),
+            "downloaded_files": payload.get("downloaded_files"),
+            "error": payload.get("error"),
+        }
+        return out, summary
+
+    return _invoke_with_telemetry(
+        "jev_autopilot",
+        {
+            "goal": goal,
+            "max_steps": max_steps,
+            "window_id": window_id,
+            "window_title": window_title,
         },
         _run,
         capture_error_shot=False,

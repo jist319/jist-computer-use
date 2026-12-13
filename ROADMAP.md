@@ -2,6 +2,11 @@
 
 ## Completed Milestones
 
+### v2.4.0 — JEV Autonomous `choice + box` Autopilot & Creator Export Resilience
+- Added `decide_autonomous_step` (`choice + box` speculative fan-out) and `jev_autopilot` / `autonomous_goal` loop so JEV drives unfamiliar multi-step menus (`内容分析` / `单篇视频` / `下载表格`) locally at ~0.6s/step with zero mid-flow bounces back to the main LLM.
+- Upgraded `inspect_desktop_frame` to functional synonym matching by default (`笔记数据` <-> `内容分析`, `导出数据` <-> `下载表格`).
+- Added automatic OS GTK file-save dialog confirmation (`保存(S)` -> `Return` + `~/下载` file detection), dual-Chrome window focus locking in `open_chrome_tabs`, and `"optional": true` step continuation.
+
 ### v2.3.0 — Deep Human Kinematics & Physiological Timing (`human_kinematics.py`)
 - **2D Truncated-Gaussian Box Landing**: Eliminated exact geometric-center pixel hits inside JEV & `SiteMemory` bounding boxes (with natural left-of-center targeting on wide horizontal input bars).
 - **Staggered Native X11 `XTEST` Shortcut Chords**: Replaced `0ms` instantaneous `xdotool` chords (`Ctrl+V`, `Ctrl+A`, `Ctrl+L`, `Ctrl+1..9`) with physical staggered modifier lead-in, key dwell, and trailing modifier release over `XTEST`.

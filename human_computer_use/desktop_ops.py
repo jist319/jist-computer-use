@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import time
+from pathlib import Path
 from typing import Any, Literal
 
 from .human_kinematics import hashtag_popup_wait_s, lognormal_delay_s
@@ -327,14 +328,120 @@ def select_file_dialog_impl(
     }
 
 
+def detect_recent_downloads(since_epoch: float) -> list[str]:
+    """Return newly created/modified files in ~/下载 or ~/Downloads since `since_epoch`."""
+    found: list[tuple[float, str]] = []
+    home = Path.home()
+    for folder_name in ("下载", "Downloads"):
+        d = home / folder_name
+        if not d.is_dir():
+            continue
+        try:
+            for item in d.iterdir():
+                if not item.is_file() or item.name.endswith(".crdownload") or item.name.startswith("."):
+                    continue
+                mtime = item.stat().st_mtime
+                if mtime >= (since_epoch - 0.5):
+                    found.append((mtime, str(item)))
+        except OSError:
+            continue
+    found.sort(key=lambda x: x[0])
+    return [p for _, p in found]
+
+
+def confirm_save_dialog_impl(
+    wait_for_dialog_ms: int = 1800,
+    since_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Detect and confirm an OS GTK/Portal file-save dialog (`保存(S)` / `Save`) via Return.
+
+    Also scans `~/下载` (`~/Downloads`) for any newly written export file (.csv / .xlsx).
+    Safe no-op if Chrome downloaded silently without opening a modal dialog.
+    """
+    t_ref = since_epoch if since_epoch is not None else (time.time() - 2.0)
+    dialog_wid: int | None = None
+    deadline = time.monotonic() + max(0.15, min(10.0, wait_for_dialog_ms / 1000.0))
+
+    while time.monotonic() < deadline:
+        wdata = list_windows_data()
+        act_id = wdata["active_window_id"]
+        for w in wdata["windows"]:
+            if is_file_picker_window(w):
+                dialog_wid = w["window_id"]
+                if act_id != dialog_wid:
+                    subprocess.run(
+                        ["xdotool", "windowactivate", "--sync", str(dialog_wid)],
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                break
+        if dialog_wid is None and _is_x11_transient_dialog(act_id):
+            dialog_wid = act_id
+        if dialog_wid is not None:
+            break
+        time.sleep(0.12)
+
+    if dialog_wid is not None:
+        time.sleep(lognormal_delay_s(150.0, sigma=0.22, min_ms=100.0, max_ms=230.0))
+        send_human_key("Return")
+        time.sleep(lognormal_delay_s(520.0, sigma=0.20, min_ms=380.0, max_ms=720.0))
+        # Handle potential overwrite confirmation or double-Return GTK4 quirk
+        still_open = any(w["window_id"] == dialog_wid for w in list_windows_data()["windows"])
+        if still_open:
+            send_human_key("Return")
+            time.sleep(lognormal_delay_s(300.0, sigma=0.20, min_ms=200.0, max_ms=420.0))
+
+    downloads = detect_recent_downloads(t_ref)
+    return {
+        "ok": True,
+        "action": "confirm_save_dialog",
+        "dialog_confirmed": dialog_wid is not None,
+        "dialog_window_id": dialog_wid,
+        "downloaded_files": downloads,
+    }
+
+
 def open_chrome_tabs_impl(
     urls: list[str],
     activate: bool = True,
     wait_ms: int = 900,
+    window_id: int | None = None,
+    window_title: str | None = None,
 ) -> dict[str, Any]:
     clean_urls = [u.strip() for u in urls if u and u.strip()]
     if not clean_urls:
         return {"ok": False, "error": "No valid URLs provided"}
+
+    # Lock onto the intended Chrome window BEFORE opening tabs so dual-Chrome setups
+    # never attach tabs to one window and focus a different Chrome window.
+    target_wid: int | None = window_id
+    wdata = list_windows_data()
+    chrome_wins = [
+        w for w in wdata["windows"] if "google-chrome" in str(w.get("wm_class", "")).lower()
+    ]
+    if target_wid is None and window_title:
+        for w in chrome_wins:
+            if window_title.lower() in str(w.get("title", "")).lower():
+                target_wid = w["window_id"]
+                break
+    if target_wid is None:
+        # Prefer currently focused Chrome window, else creator-related Chrome window, else latest Chrome window
+        focused_chrome = [w for w in chrome_wins if w.get("focused")]
+        if focused_chrome:
+            target_wid = focused_chrome[0]["window_id"]
+        elif chrome_wins:
+            creator_kws = ("创作", "视频号", "抖音", "小红书", "快手", "bilibili", "哔哩")
+            creator_wins = [
+                w
+                for w in chrome_wins
+                if any(k in str(w.get("title", "")).lower() for k in creator_kws)
+            ]
+            target_wid = (creator_wins[-1] if creator_wins else chrome_wins[-1])["window_id"]
+
+    if target_wid is not None:
+        activate_window_impl(window_id=target_wid)
+        time.sleep(0.08)
 
     chrome_bin = "/opt/google/chrome/chrome"
     if not os.path.exists(chrome_bin):
@@ -349,11 +456,15 @@ def open_chrome_tabs_impl(
     if wait_ms > 0:
         time.sleep(min(8.0, wait_ms / 1000.0))
     if activate:
-        activate_window_impl(wm_class="google-chrome")
+        if target_wid is not None:
+            activate_window_impl(window_id=target_wid)
+        else:
+            activate_window_impl(wm_class="google-chrome")
     return {
         "ok": True,
         "action": "open_chrome_tabs",
         "opened_count": len(clean_urls),
+        "target_window_id": target_wid,
         "urls": clean_urls,
     }
 

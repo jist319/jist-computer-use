@@ -303,3 +303,133 @@ def test_smart_flow_guards_final_publish_and_captcha_walls(tmp_path: Path) -> No
     )
     assert cap_res["ok"] is False
     assert cap_res["halted_reason"] == "safety_verification_required"
+
+
+def test_autonomous_goal_loop_navigates_multiple_steps_without_llm_roundtrip(
+    tmp_path: Path, monkeypatch
+) -> None:
+    settings = _make_test_settings(tmp_path)
+    tlog = TelemetryLogger(settings)
+    step_counter = 0
+
+    def _autopilot_handler(req: httpx2.Request) -> httpx2.Response:
+        nonlocal step_counter
+        raw = req.read().decode("utf-8", errors="ignore")
+        if '"decision"' not in raw:
+            # Step 0 optional locate_and_click: element absent
+            return httpx2.Response(
+                200,
+                json={
+                    "model": "jev-1.14.0",
+                    "answers": {
+                        "t0_vis": {"type": "noul", "noul": 0.02},
+                        "t0_box": {
+                            "type": "box",
+                            "box": {"left": 0.1, "top": 0.1, "right": 0.2, "bottom": 0.2},
+                            "confidence": 0.1,
+                        },
+                        "__safety_wall": {"type": "noul", "noul": 0.01},
+                    },
+                },
+            )
+        step_counter += 1
+        if step_counter == 1:
+            # Sub-step 1: JEV chooses to click "内容分析" menu item
+            return httpx2.Response(
+                200,
+                json={
+                    "model": "jev-1.14.0",
+                    "answers": {
+                        "__safety_wall": {"type": "noul", "noul": 0.01},
+                        "decision": {
+                            "type": "choice",
+                            "choice": "click_next_ui",
+                            "confidence": 0.92,
+                        },
+                        "next_ui_box": {
+                            "type": "box",
+                            "box": {"left": 0.03, "top": 0.45, "right": 0.09, "bottom": 0.50},
+                            "confidence": 0.88,
+                        },
+                        "popup_close_box": {
+                            "type": "box",
+                            "box": {"left": 0.5, "top": 0.5, "right": 0.6, "bottom": 0.6},
+                            "confidence": 0.1,
+                        },
+                        "confirm_box": {
+                            "type": "box",
+                            "box": {"left": 0.5, "top": 0.5, "right": 0.6, "bottom": 0.6},
+                            "confidence": 0.1,
+                        },
+                    },
+                },
+            )
+        # Sub-step 2: JEV sees data table is now open and declares goal_complete
+        return httpx2.Response(
+            200,
+            json={
+                "model": "jev-1.14.0",
+                "answers": {
+                    "__safety_wall": {"type": "noul", "noul": 0.01},
+                    "decision": {
+                        "type": "choice",
+                        "choice": "goal_complete",
+                        "confidence": 0.98,
+                    },
+                    "next_ui_box": {
+                        "type": "box",
+                        "box": {"left": 0.1, "top": 0.1, "right": 0.2, "bottom": 0.2},
+                        "confidence": 0.2,
+                    },
+                    "popup_close_box": {
+                        "type": "box",
+                        "box": {"left": 0.1, "top": 0.1, "right": 0.2, "bottom": 0.2},
+                        "confidence": 0.1,
+                    },
+                    "confirm_box": {
+                        "type": "box",
+                        "box": {"left": 0.1, "top": 0.1, "right": 0.2, "bottom": 0.2},
+                        "confidence": 0.1,
+                    },
+                },
+            },
+        )
+
+    jev = JevClient(
+        settings=settings,
+        telemetry=tlog,
+        http_client=httpx2.Client(transport=httpx2.MockTransport(_autopilot_handler)),
+    )
+
+    clicks: list[tuple[int, int]] = []
+    monkeypatch.setattr(smart_flow, "list_windows_data", lambda: {"active_window_id": 1, "windows": []})
+    monkeypatch.setattr(
+        smart_flow,
+        "xlib_glide",
+        lambda x, y, speed_factor=2.6: (
+            clicks.append((x, y))
+            or {"from": {"x": 500, "y": 500}, "to": {"x": x, "y": y}, "duration_ms": 15}
+        ),
+    )
+    monkeypatch.setattr(smart_flow, "xlib_button_click", lambda button="left", clicks=1: None)
+
+    flow_res = smart_flow.execute_smart_flow(
+        [
+            {"action": "locate_and_click", "target": "不存在的可选按钮", "optional": True},
+            {
+                "action": "autonomous_goal",
+                "goal": "进入内容分析数据列表页",
+                "max_steps": 5,
+                "settle_ms": 250,
+            },
+        ],
+        jev_client=jev,
+        telemetry=tlog,
+        frame_provider=lambda: PILImage.new("RGB", (2560, 1600)),
+    )
+
+    assert flow_res["ok"] is True
+    assert flow_res["completed_steps"] == 2
+    assert flow_res["results"][0].get("optional_skipped") is True
+    assert flow_res["results"][1]["status"] == "goal_complete"
+    assert len(clicks) == 1

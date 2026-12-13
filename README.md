@@ -1,4 +1,4 @@
-# human-computer-use (v2.3.0)
+# human-computer-use (v2.4.0)
 
 面向 **Debian / Linux X11** 桌面的高速拟人鼠标轨迹 **Model Context Protocol (MCP) Server**（集成 **TypeSafe JEV `jev-1.14.0` 毫秒级视觉闭环定位** + **`HumanMoveMouse` 零 CDP 物理轨迹**），专为 **Google Antigravity** 等支持 MCP 的 AI Agent 设计。
 
@@ -139,11 +139,12 @@ tail -f logs/server.log
 
 ---
 
-## 提供的 MCP 工具一览（共 18 个）
+## 提供的 MCP 工具一览（共 19 个）
 
 | 工具名 | 说明 |
 | :--- | :--- |
-| `run_smart_flow` | **推荐首选**：单轮一次性下发语义任务流（如关弹窗 -> 点上传选视频 -> 等表单出现 -> 填标题正文话题），由本地 JEV + `HumanMoveMouse` 闭环跑完 |
+| `jev_autopilot` | **自主导航首选**：只需给一句总目标（如“进入单篇作品数据列表并下载表格”），JEV 每 ~0.6s 自主通过 `choice + box` 决策点菜单/切标签/点下载/回车确认保存框，全程不退回主大模型 |
+| `run_smart_flow` | **多步/多标签闭环首选**：单轮一次性下发多平台语义任务流（支持嵌套 `autonomous_goal`、`optional: true`、同屏多字段单次合并定位及保存弹窗自动确认） |
 | `jev_inspect` | 通过 TypeSafe JEV (`jev-1.14.0`) 单次并发定位当前桌面多个目标控件的物理像素坐标、存在概率与页面状态 |
 | `screenshot` | 截取桌面画面（`detail="standard"` 默认 `1280x800`，`detail="high"` 原生分辨率） |
 | `run_batch` | 在单轮调用中顺序执行多步 UI 连招（含点击、拖拽、输入、加话题、选文件等），遇错即停并保存现场快照 |

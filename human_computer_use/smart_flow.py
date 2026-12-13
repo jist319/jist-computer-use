@@ -19,6 +19,10 @@ from .config import SETTINGS
 from .desktop_ops import (
     activate_window_impl,
     add_hashtags_impl,
+    confirm_save_dialog_impl,
+    detect_recent_downloads,
+    is_file_picker_window,
+    list_windows_data,
     open_chrome_tabs_impl,
     press_key_impl,
     select_file_dialog_impl,
@@ -49,6 +53,7 @@ _SUBMIT_GUARD_PATTERN = re.compile(
     r"(立即发布|确认发布|发布作品|发布视频|确认支付|立即支付|永久删除|publish\s*now|confirm\s*payment)",
     re.IGNORECASE,
 )
+_EXPORT_DOWNLOAD_PATTERN = re.compile(r"(导出|下载|export|download)", re.IGNORECASE)
 
 
 def _is_guarded_submit_target(target_desc: str) -> bool:
@@ -151,6 +156,7 @@ def _actuate_located_step(
     }
 
     if act == "locate_and_click":
+        t_after_click = time.time()
         file_to_pick = step.get("then_select_file")
         if file_to_pick:
             base_delay = max(150, min(4000, int(step.get("dialog_delay_ms", 550))))
@@ -163,6 +169,20 @@ def _actuate_located_step(
             if not pick_res.get("ok", False):
                 out["ok"] = False
                 out["error"] = pick_res.get("error")
+            return out
+
+        target_text = str(step.get("target", ""))
+        auto_save = step.get("then_confirm_save")
+        if auto_save is True or (
+            auto_save is None and bool(_EXPORT_DOWNLOAD_PATTERN.search(target_text))
+        ):
+            save_res = confirm_save_dialog_impl(
+                wait_for_dialog_ms=int(step.get("wait_for_dialog_ms", 1800)),
+                since_epoch=t_after_click,
+            )
+            out["save_dialog"] = save_res
+            if save_res.get("downloaded_files"):
+                out["downloaded_files"] = save_res["downloaded_files"]
         return out
 
     if act == "locate_and_fill":
@@ -190,6 +210,231 @@ def _actuate_located_step(
         return out
 
     return out
+
+
+def execute_autonomous_goal_loop(
+    goal: str,
+    *,
+    max_steps: int = 8,
+    settle_ms: int = 1100,
+    speed_factor: float = SETTINGS.default_speed_factor,
+    min_box_confidence: float | None = None,
+    allow_final_submit: bool = False,
+    jev_client: JevClient = JEV_CLIENT,
+    frame_provider=capture_native_pil,
+) -> dict[str, Any]:
+    """Run a local JEV `choice + box` autonomous decision loop without bouncing to the main LLM."""
+    conf_thresh = (
+        min_box_confidence if min_box_confidence is not None else SETTINGS.jev_min_box_confidence
+    )
+    limit = max(1, min(15, int(max_steps)))
+    wait_s = max(0.25, min(5.0, int(settle_ms) / 1000.0))
+
+    t_epoch_start = time.time()
+    t0 = time.perf_counter()
+    recent_actions: list[str] = []
+    clicked_points: list[tuple[int, int]] = []
+    trace: list[dict[str, Any]] = []
+    jev_calls = 0
+    jev_ms = 0
+
+    for sub_idx in range(limit):
+        # Fast X11 pre-check: if an OS GTK file-save dialog is open, confirm it immediately
+        try:
+            open_wins = list_windows_data().get("windows") or []
+        except Exception:
+            open_wins = []
+        if any(is_file_picker_window(w) for w in open_wins):
+            save_res = confirm_save_dialog_impl(wait_for_dialog_ms=600, since_epoch=t_epoch_start)
+            recent_actions.append(f"sub_step {sub_idx + 1}: confirmed OS file-save dialog (Return)")
+            trace.append(
+                {
+                    "sub_step": sub_idx,
+                    "decision": "auto_confirm_os_save_dialog",
+                    "downloaded_files": save_res.get("downloaded_files", []),
+                }
+            )
+            time.sleep(0.35)
+            continue
+
+        frame = frame_provider()
+        dw, dh = frame.size
+        dec = jev_client.decide_autonomous_step(
+            frame,
+            goal=goal,
+            recent_actions=recent_actions[-6:],
+            allow_final_submit=allow_final_submit,
+        )
+        jev_calls += 1
+        jev_ms += int(dec.get("jev_latency_ms", 0))
+
+        if dec["safety"]["blocked"]:
+            return {
+                "ok": False,
+                "action": "autonomous_goal",
+                "halted_reason": "safety_verification_required",
+                "error": (
+                    "Halted: JEV detected CAPTCHA, slider verification, or login wall "
+                    f"(prob={dec['safety']['captcha_or_login_wall_prob']})."
+                ),
+                "jev_calls": jev_calls,
+                "jev_total_ms": jev_ms,
+                "sub_steps": trace,
+                "downloaded_files": detect_recent_downloads(t_epoch_start),
+                "duration_ms": round((time.perf_counter() - t0) * 1000),
+            }
+
+        choice = dec["decision"]
+        t_info = dec.get("target")
+
+        if choice == "goal_complete":
+            trace.append(
+                {
+                    "sub_step": sub_idx,
+                    "decision": "goal_complete",
+                    "decision_confidence": dec["decision_confidence"],
+                    "jev_latency_ms": dec["jev_latency_ms"],
+                }
+            )
+            return {
+                "ok": True,
+                "action": "autonomous_goal",
+                "status": "goal_complete",
+                "goal": goal,
+                "jev_calls": jev_calls,
+                "jev_total_ms": jev_ms,
+                "sub_steps": trace,
+                "downloaded_files": detect_recent_downloads(t_epoch_start),
+                "duration_ms": round((time.perf_counter() - t0) * 1000),
+            }
+
+        if choice == "cannot_proceed":
+            trace.append(
+                {
+                    "sub_step": sub_idx,
+                    "decision": "cannot_proceed",
+                    "decision_confidence": dec["decision_confidence"],
+                }
+            )
+            return {
+                "ok": False,
+                "action": "autonomous_goal",
+                "halted_reason": "cannot_proceed",
+                "error": f"JEV determined no visible UI action can advance goal: `{goal}`",
+                "jev_calls": jev_calls,
+                "jev_total_ms": jev_ms,
+                "sub_steps": trace,
+                "downloaded_files": detect_recent_downloads(t_epoch_start),
+                "duration_ms": round((time.perf_counter() - t0) * 1000),
+            }
+
+        if choice == "wait_loading":
+            time.sleep(1.1)
+            recent_actions.append(f"sub_step {sub_idx + 1}: waited 1.1s for page loading")
+            trace.append({"sub_step": sub_idx, "decision": "wait_loading"})
+            continue
+
+        if choice == "scroll_down":
+            xlib_scroll(
+                direction="down",
+                notches=7,
+                target_xy=(round(dw * 0.55), round(dh * 0.58)),
+                speed_factor=speed_factor,
+            )
+            time.sleep(0.55)
+            recent_actions.append(f"sub_step {sub_idx + 1}: scrolled down 7 notches")
+            trace.append({"sub_step": sub_idx, "decision": "scroll_down"})
+            continue
+
+        if choice in ("click_next_ui", "dismiss_popup", "confirm_save_dialog"):
+            if not t_info or float(t_info.get("confidence", 0.0)) < (conf_thresh * 0.75):
+                trace.append(
+                    {
+                        "sub_step": sub_idx,
+                        "decision": choice,
+                        "error": "Target box confidence too low",
+                        "target": t_info,
+                    }
+                )
+                return {
+                    "ok": False,
+                    "action": "autonomous_goal",
+                    "halted_reason": "low_confidence",
+                    "error": f"JEV chose `{choice}` but box confidence was too low ({t_info})",
+                    "jev_calls": jev_calls,
+                    "jev_total_ms": jev_ms,
+                    "sub_steps": trace,
+                    "downloaded_files": detect_recent_downloads(t_epoch_start),
+                    "duration_ms": round((time.perf_counter() - t0) * 1000),
+                }
+
+            cx, cy = t_info["center"]["x"], t_info["center"]["y"]
+            # Anti-repeat guard: if clicking the exact same ~22px spot for the 3rd time, scroll or finish
+            near_repeats = sum(
+                1 for px, py in clicked_points if ((px - cx) ** 2 + (py - cy) ** 2) ** 0.5 <= 24.0
+            )
+            if near_repeats >= 2:
+                trace.append(
+                    {
+                        "sub_step": sub_idx,
+                        "decision": "anti_repeat_stop",
+                        "repeated_center": {"x": cx, "y": cy},
+                    }
+                )
+                break
+
+            clicked_points.append((cx, cy))
+            landing = sample_box_landing_point(t_info["pixel_box"], dw, dh)
+            t_before_click = time.time()
+            glide = xlib_glide(landing["x"], landing["y"], speed_factor=speed_factor)
+            time.sleep(aim_settle_delay_s())
+            xlib_button_click("left", 1)
+            time.sleep(wait_s)
+
+            # Check if clicking triggered an OS GTK file-save dialog
+            dl_files: list[str] = []
+            try:
+                post_wins = list_windows_data().get("windows") or []
+            except Exception:
+                post_wins = []
+            if any(is_file_picker_window(w) for w in post_wins):
+                sv = confirm_save_dialog_impl(
+                    wait_for_dialog_ms=800, since_epoch=t_before_click
+                )
+                dl_files = sv.get("downloaded_files", [])
+                recent_actions.append(
+                    f"sub_step {sub_idx + 1}: {choice} at ({landing['x']}, {landing['y']}) "
+                    "and confirmed OS file-save dialog (file saved)"
+                )
+            else:
+                dl_files = detect_recent_downloads(t_before_click)
+                dl_note = f" (downloaded {len(dl_files)} file)" if dl_files else ""
+                recent_actions.append(
+                    f"sub_step {sub_idx + 1}: {choice} at ({landing['x']}, {landing['y']}){dl_note}"
+                )
+
+            trace.append(
+                {
+                    "sub_step": sub_idx,
+                    "decision": choice,
+                    "clicked_at": glide["to"],
+                    "box_confidence": t_info["confidence"],
+                    "jev_latency_ms": dec["jev_latency_ms"],
+                    "downloaded_files": dl_files,
+                }
+            )
+
+    return {
+        "ok": True,
+        "action": "autonomous_goal",
+        "status": "max_steps_reached",
+        "goal": goal,
+        "jev_calls": jev_calls,
+        "jev_total_ms": jev_ms,
+        "sub_steps": trace,
+        "downloaded_files": detect_recent_downloads(t_epoch_start),
+        "duration_ms": round((time.perf_counter() - t0) * 1000),
+    }
 
 
 def execute_smart_flow(
@@ -535,6 +780,25 @@ def execute_smart_flow(
                         r["jev_latency_ms"] = insp["jev_latency_ms"]
                         r["confidence"] = t_res["confidence"]
 
+            elif act in ("autonomous_goal", "autopilot"):
+                r = execute_autonomous_goal_loop(
+                    goal=str(step["goal"]),
+                    max_steps=int(step.get("max_steps", 8)),
+                    settle_ms=int(step.get("settle_ms", 1100)),
+                    speed_factor=step_speed,
+                    min_box_confidence=conf_thresh,
+                    allow_final_submit=allow_final_submit,
+                    jev_client=jev_client,
+                    frame_provider=frame_provider,
+                )
+                total_jev_calls += int(r.get("jev_calls", 0))
+                total_jev_ms += int(r.get("jev_total_ms", 0))
+
+            elif act == "confirm_save_dialog":
+                r = confirm_save_dialog_impl(
+                    wait_for_dialog_ms=int(step.get("wait_for_dialog_ms", 2000)),
+                )
+
             elif act == "activate_window":
                 r = activate_window_impl(
                     window_id=step.get("window_id"),
@@ -546,6 +810,8 @@ def execute_smart_flow(
                     urls=step.get("urls", []),
                     activate=bool(step.get("activate", True)),
                     wait_ms=int(step.get("wait_ms", 1200)),
+                    window_id=step.get("window_id"),
+                    window_title=step.get("window_title"),
                 )
             elif act in ("switch_tab", "switch_chrome_tab"):
                 r = switch_chrome_tab_impl(
@@ -647,6 +913,16 @@ def execute_smart_flow(
 
         results.append(r)
         if not step_ok:
+            is_optional = bool(step.get("optional", False))
+            hard_halt = r.get("halted_reason") in (
+                "safety_verification_required",
+                "physical_failsafe",
+                "final_submit_guarded",
+            )
+            if is_optional and not hard_halt:
+                r["optional_skipped"] = True
+                idx += 1
+                continue
             return {
                 "ok": False,
                 "halted_reason": r.get("halted_reason", "step_failed"),
