@@ -438,11 +438,48 @@ def get_cached_screen_map() -> ScreenMapSnapshot | None:
     return LAST_SCREEN_MAP
 
 
+def find_matching_elements(
+    snap: ScreenMapSnapshot,
+    targets: list[str],
+    *,
+    exact: bool = False,
+    near_xy: tuple[int, int] | None = None,
+) -> list[ScreenElement]:
+    """Find Screen DOM elements matching any target string, ranked by exactness & proximity to `near_xy`."""
+    clean_targets = [t.strip() for t in targets if t and t.strip()]
+    if not clean_targets:
+        return []
+    lowered = [t.lower() for t in clean_targets]
+
+    matches: list[tuple[int, float, int, ScreenElement]] = []
+    for el in snap.elements:
+        el_low = el.text.strip().lower()
+        if not el_low:
+            continue
+        is_exact = el_low in lowered
+        if exact and not is_exact:
+            continue
+        if not is_exact and not any(t in el_low for t in lowered):
+            continue
+        exact_rank = 0 if is_exact else 1
+        if near_xy is not None:
+            dx = el.center["x"] - near_xy[0]
+            dy = el.center["y"] - near_xy[1]
+            dist = (dx * dx + dy * dy) ** 0.5
+        else:
+            dist = 0.0
+        matches.append((exact_rank, dist, el.id, el))
+
+    matches.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [item[3] for item in matches]
+
+
 def format_screen_map_payload(
     snap: ScreenMapSnapshot,
     *,
     query_filter: str | None = None,
     include_boxes: bool = False,
+    include_hint: bool = True,
 ) -> dict[str, Any]:
     """Build a compact JSON-serializable Screen DOM summary for LLM or JEV consumption."""
     els = snap.elements
@@ -454,31 +491,35 @@ def format_screen_map_payload(
             ]
 
     compact_elements = []
-    for e in els:
-        item: dict[str, Any] = {
-            "id": e.id,
-            "text": e.text,
-            "center": e.center,
-        }
-        if e.kind != "text":
-            item["kind"] = e.kind
-        if include_boxes:
-            item["box"] = e.box
-        compact_elements.append(item)
+    if query_filter or include_boxes:
+        for e in els:
+            item: dict[str, Any] = {
+                "id": e.id,
+                "text": e.text,
+                "center": e.center,
+            }
+            if e.kind != "text":
+                item["kind"] = e.kind
+            if include_boxes:
+                item["box"] = e.box
+            compact_elements.append(item)
 
-    return {
+    payload: dict[str, Any] = {
         "ok": True,
         "snapshot_id": snap.snapshot_id,
         "desktop_size": {"width": snap.desktop_width, "height": snap.desktop_height},
         "ocr_latency_ms": snap.ocr_ms,
         "element_count": len(snap.elements),
-        "matched_count": len(compact_elements),
+        "matched_count": len(els),
         "rows_view": snap.rows_text if not query_filter else "\n".join(
             f"[#{e.id}] {e.text} @({e.center['x']},{e.center['y']})" for e in els
         ),
-        "elements": compact_elements if (query_filter or include_boxes) else [],
-        "usage_hint": (
-            "Pass `element_id` to `click_element` / `fill_element` (or `{\"action\": \"click_element\", \"id\": N}` "
-            "in `run_smart_flow` / `run_batch`) to click any `[#ID]` directly with HumanMoveMouse!"
-        ),
     }
+    if query_filter or include_boxes:
+        payload["elements"] = compact_elements
+    if include_hint:
+        payload["usage_hint"] = (
+            "Use `click_element(element_id=N)` or `run_smart_flow` (`click_element`/`fill_element`/"
+            "`hover_element`/`scroll_to_text`/`wait_until_text`) to actuate `[#ID]`s directly."
+        )
+    return payload

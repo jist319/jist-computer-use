@@ -3,20 +3,21 @@ trigger: always_on
 description: "High-speed, zero-CDP execution rules whenever using the human-computer-use MCP server for desktop or creator-platform tasks."
 ---
 
-# Global `human-computer-use` Speed & Stealth Rules (v2.5+)
+# Global `human-computer-use` Speed & Stealth Rules (v2.6+)
 
 Whenever a task involves operating the user's real Linux X11 desktop, daily Chrome browser, local GUI apps (WPS, WeChat, etc.), or risk-controlled creator platforms (抖音, 小红书, 快手, B站, 视频号, X, YouTube) via the **`human-computer-use`** MCP server:
 
-1. **Read the Skill & Tool Schema First**: Before calling any `human-computer-use` tool, read `~/.gemini/config/skills/human-computer-use/SKILL.md` and the relevant schema in `~/.gemini/antigravity/mcp/human-computer-use/` (`get_screen_map.json`, `click_element.json`, `jev_autopilot.json`, or `run_smart_flow.json`).
-2. **PREFER PURE-TEXT SCREEN DOM OVER SCREENSHOTS (`get_screen_map` + `click_element`, ~0.5s, ZERO IMAGE WAIT)**:
-   - Sending screenshots back to the main LLM costs `30–90s` per turn and bloats context! **NEVER** run a `screenshot -> 1 click -> screenshot` loop for text-bearing web/desktop UIs.
-   - Use **`get_screen_map()`** (or `{"action": "extract_screen_map"}` in `run_smart_flow` with `screenshot_after=false`) to convert the live `2560x1600` X11 screen into a row-aligned `[#ID]` text & table map via local ONNX `RapidOCR` (~0.5s), then click/fill exact controls via **`click_element(element_id=...)`** (`screenshot_after=false`, `refresh_map_after=true`) using `HumanMoveMouse`.
-3. **LET HYBRID JEV + SCREEN DOM DRIVE MULTI-STEP NAVIGATION (`jev_autopilot` / `run_smart_flow`)**:
-   - When navigating unfamiliar creator menus (`笔记数据` vs `内容分析`, `导出数据` vs `下载表格`), use **`jev_autopilot(goal="...", screenshot_after=false)`** or `{"action": "autonomous_goal", "goal": "..."}` inside **`run_smart_flow`**. Hybrid Screen DOM + JEV (`jev-1.14.0` `choice + box`) clicks menus/sub-tabs/export buttons locally at ~0.8s/step, auto-confirms OS GTK `保存(S)` dialogs (`downloaded_files` in `~/下载`), and returns `screen_map_rows` in pure text!
-   - When filling known forms/uploads, batch the entire flow into **ONE `run_smart_flow` call** (use `"optional": true` on steps that might not appear on every tab).
-4. **Fast Creator Data Reading**:
-   - First check `downloaded_files` (`.csv` / `.xlsx` in `~/下载`) and parse directly via Python/shell in <0.2s.
-   - Otherwise read metrics directly from `screen_map_rows` / `get_screen_map().rows_view` in pure text! Reserve `screenshot()` only for purely graphical/non-text views (charts, images, canvases).
+1. **Read the Skill & Minimal Schemas First (Do NOT Read All 21 JSON Schemas!)**:
+   - Read `~/.gemini/config/skills/human-computer-use/SKILL.md` (which embeds the complete `run_smart_flow` step cheat sheet & 5-platform publishing pitfall guide) and **only the 1–3 tool schemas you actually call** in `~/.gemini/antigravity/mcp/human-computer-use/` (typically just `list_windows.json` and `run_smart_flow.json`, plus `click_element.json` or `jev_autopilot.json` if needed).
+2. **ISOLATE MULTI-PLATFORM PUBLISHING IN A CLEAN-CONTEXT `self` SUBAGENT**:
+   - If the current conversation already carries heavy prior history (e.g. after coding, rendering, or QA-ing a video) and you need to execute multi-platform publishing (3–5 platforms), **delegate the desktop publishing run to `invoke_subagent(TypeName="self", Role="Multi-Platform Publisher", ...)`** with the staged file paths, `publish.md` texts/hashtags, and target schedule times! A clean `~20k`-token subagent decides 5–8x faster per turn than a `300k–500k`-token main conversation and avoids mid-flow context auto-compaction.
+3. **PREFER PURE-TEXT SCREEN DOM & LOCAL OCR LOOPS OVER SCREENSHOTS OR LLM POLLING**:
+   - Sending screenshots back to the main LLM costs `30–90s` per turn! Always set `screenshot_after=false` on `run_smart_flow` / `click_element` / `jev_autopilot`.
+   - Use **`wait_until_text`** (local RapidOCR polling, 0 JEV calls, 0 LLM turns) instead of multi-turn `wait + extract_screen_map` polling while videos upload!
+   - Use **`scroll_to_text`** (local wheel + RapidOCR target finder/clicker) to scroll long forms or time-picker hour/minute drums (`"18"`, `"07"`) in **1 local step (~1.5s)** instead of 5–8 LLM turns!
+   - Use **`hover_element` / `locate_and_hover`** for hover-triggered cover buttons (小红书/快手), and pass **`site="channels"`** on 视频号 so `#话题` uses `space` confirmation with **strictly 1 space between adjacent hashtags** and zero newlines (`site="bilibili"` + `prefix_hash=false` for B站 10-tag Return pills).
+4. **LET HYBRID JEV + SCREEN DOM DRIVE NAVIGATION & FAST DATA READING**:
+   - For unfamiliar analytics menus, use **`jev_autopilot(goal="...", screenshot_after=false)`** or `{"action": "autonomous_goal", ...}` inside `run_smart_flow`. Parse `downloaded_files` (`~/下载/*.csv` / `*.xlsx`) via Python first (<0.2s), else read `screen_map_rows` / `rows_view` in pure text.
 5. **Anti-Risk-Control & Safety**:
-   - Never attach CDP / `chrome-devtools` or Antigravity's built-in `browser` subagent to risk-controlled creator accounts; use `human-computer-use` on the user's daily logged-in Chrome (pass `window_id` from `list_windows` when multiple Chrome windows are open).
+   - Never attach CDP / `chrome-devtools` or Antigravity's built-in `browser` subagent to risk-controlled creator accounts; use `human-computer-use` on the user's daily logged-in Chrome (pass `window_id` from `list_windows` when multiple Chrome windows exist).
    - Never attempt to solve or drag CAPTCHAs/sliders (halt and ask the user), and stop before clicking final "Publish / Pay / Delete" buttons unless explicitly instructed.

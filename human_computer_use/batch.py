@@ -18,7 +18,14 @@ from .desktop_ops import (
 )
 from .human_kinematics import aim_settle_delay_s, jitter_target_point, saccade_step_pause_s
 from .logger import TELEMETRY, TelemetryLogger
-from .smart_flow import actuate_screen_element
+from .smart_flow import (
+    _invoke_hashtags_compat,
+    _next_non_wait_step_is_hashtags,
+    actuate_screen_element,
+    hover_screen_element,
+    scroll_to_text_local,
+    wait_until_text_local,
+)
 from .x11_driver import (
     CoordinateSpace,
     capture_raw_jpeg_bytes,
@@ -66,6 +73,51 @@ def execute_batch_steps(
                     tab_index=step.get("tab_index"),
                     direction=step.get("direction", "next"),
                 )
+            elif act == "hover_element":
+                elem_id = int(step.get("id") if step.get("id") is not None else step["element_id"])
+                r = hover_screen_element(
+                    elem_id,
+                    speed_factor=step_speed,
+                    offset_x=int(step.get("offset_x", 0)),
+                    offset_y=int(step.get("offset_y", 0)),
+                    hover_ms=int(step.get("hover_ms", 380)),
+                    refresh_map=bool(step.get("refresh_map", False)),
+                )
+            elif act == "wait_until_text":
+                r = wait_until_text_local(
+                    text=step.get("text"),
+                    any_of=step.get("any_of"),
+                    all_of=step.get("all_of"),
+                    absent=step.get("absent"),
+                    region=step.get("region"),
+                    detail=str(step.get("detail", "standard")),
+                    timeout_ms=int(step.get("timeout_ms", 25000)),
+                    poll_ms=int(step.get("poll_ms", 850)),
+                    include_map=bool(step.get("include_map", False)),
+                )
+            elif act == "scroll_to_text":
+                txy_scroll = (
+                    resolve_xy(step["x"], step["y"], step_space)
+                    if (step.get("x") is not None and step.get("y") is not None)
+                    else None
+                )
+                r = scroll_to_text_local(
+                    text=step.get("text"),
+                    any_of=step.get("any_of"),
+                    exact=bool(step.get("exact", False)),
+                    direction=str(step.get("direction", "down")),
+                    notches=int(step.get("notches", 5)),
+                    max_scrolls=int(step.get("max_scrolls", 8)),
+                    target_xy=txy_scroll,
+                    region=step.get("region"),
+                    detail=str(step.get("detail", "standard")),
+                    then_click=bool(step.get("then_click", False)),
+                    offset_x=int(step.get("offset_x", 0)),
+                    offset_y=int(step.get("offset_y", 0)),
+                    settle_ms=int(step.get("settle_ms", 280)),
+                    speed_factor=step_speed,
+                    allow_final_submit=bool(step.get("allow_final_submit", False)),
+                )
             elif act in ("click_element", "fill_element"):
                 elem_id = int(step.get("id") if step.get("id") is not None else step["element_id"])
                 r = actuate_screen_element(
@@ -75,6 +127,7 @@ def execute_batch_steps(
                     speed_factor=step_speed,
                     offset_x=int(step.get("offset_x", 0)),
                     offset_y=int(step.get("offset_y", 0)),
+                    hover_ms=int(step.get("hover_ms", 0)),
                     then_type_text=(
                         str(step["text"])
                         if "text" in step
@@ -83,6 +136,11 @@ def execute_batch_steps(
                     clear_first=bool(step.get("clear_first", True)),
                     press_enter=bool(step.get("press_enter", False)),
                     hashtags=step.get("hashtags"),
+                    confirm_key=step.get("confirm_key"),
+                    hashtag_wait_ms=int(step.get("hashtag_wait_ms", 420)),
+                    prefix_hash=step.get("prefix_hash"),
+                    trailing_space=step.get("trailing_space"),
+                    site=step.get("site"),
                     then_select_file=step.get("then_select_file"),
                     then_confirm_save=step.get("then_confirm_save"),
                     allow_final_submit=bool(step.get("allow_final_submit", False)),
@@ -129,18 +187,25 @@ def execute_batch_steps(
                     speed_factor=step_speed,
                 )
             elif act == "type_text":
+                raw_txt = str(step.get("text", ""))
+                press_ent = bool(step.get("press_enter", False))
+                if not press_ent and raw_txt.strip() and _next_non_wait_step_is_hashtags(steps, idx):
+                    raw_txt = raw_txt.rstrip(" \t\r\n\u3000") + " "
                 r = type_text_impl(
-                    text=str(step.get("text", "")),
+                    text=raw_txt,
                     method=step.get("method", "paste"),
                     clear_first=bool(step.get("clear_first", False)),
-                    press_enter=bool(step.get("press_enter", False)),
+                    press_enter=press_ent,
                 )
             elif act in ("add_hashtags", "type_tag"):
                 tags = step.get("tags") or ([step["tag"]] if "tag" in step else [])
-                r = add_hashtags_impl(
-                    tags=tags,
-                    confirm_key=step.get("confirm_key", "Return"),
+                r = _invoke_hashtags_compat(
+                    tags=list(tags),
+                    site=step.get("site"),
+                    confirm_key=step.get("confirm_key"),
                     wait_ms=int(step.get("wait_ms", 420)),
+                    prefix_hash=step.get("prefix_hash"),
+                    trailing_space=step.get("trailing_space"),
                 )
             elif act == "press_key":
                 r = press_key_impl(str(step["key"]))

@@ -25,7 +25,9 @@ from .desktop_ops import (
     list_windows_data,
     open_chrome_tabs_impl,
     press_key_impl,
+    resolve_site_hashtag_defaults,
     select_file_dialog_impl,
+    send_human_key,
     switch_chrome_tab_impl,
     type_text_impl,
 )
@@ -38,27 +40,70 @@ from .human_kinematics import (
 )
 from .jev_client import JEV_CLIENT, SITE_MEMORY, JevClient, SiteMemoryStore, capture_native_pil
 from .logger import TELEMETRY, TelemetryLogger
-from .screen_dom import extract_screen_dom, format_screen_map_payload, get_cached_screen_map
+from .screen_dom import (
+    extract_screen_dom,
+    find_matching_elements,
+    format_screen_map_payload,
+    get_cached_screen_map,
+)
 from .x11_driver import (
     CoordinateSpace,
     FailSafeTriggeredError,
     capture_raw_jpeg_bytes,
     resolve_xy,
+    screen_size,
     xlib_button_click,
     xlib_drag,
     xlib_glide,
     xlib_scroll,
 )
 
+# Guard true irreversible final submit/payment/delete actions while NOT false-blocking
+# creator-studio upload-entry sidebar/header links (`发布视频`, `发布作品`, `发布笔记`, `去发布`).
 _SUBMIT_GUARD_PATTERN = re.compile(
-    r"(立即发布|确认发布|发布作品|发布视频|确认支付|立即支付|永久删除|publish\s*now|confirm\s*payment)",
+    r"(立即发布|确认发布|高清发布|立即投稿|确认投稿|确认支付|立即支付|永久删除|确认删除|"
+    r"publish\s*now|confirm\s*payment|"
+    r"(?:底部|右下角|最终|确认)\s*(?:红色|蓝色)?\s*(?:发布|发表|投稿|定时发布|定时发表))",
     re.IGNORECASE,
+)
+_STANDALONE_SUBMIT_LABEL_RE = re.compile(
+    r"^(发布|发表|投稿|定时发布|定时发表|高清发布|立即投稿|立即发布|确认发布)$"
 )
 _EXPORT_DOWNLOAD_PATTERN = re.compile(r"(导出|下载|export|download)", re.IGNORECASE)
 
 
-def _is_guarded_submit_target(target_desc: str) -> bool:
-    return bool(_SUBMIT_GUARD_PATTERN.search(target_desc))
+def _is_guarded_submit_target(
+    target_desc: str,
+    box: dict[str, int] | None = None,
+) -> bool:
+    clean = target_desc.strip()
+    if not clean:
+        return False
+    if _SUBMIT_GUARD_PATTERN.search(clean):
+        return True
+    if _STANDALONE_SUBMIT_LABEL_RE.match(clean):
+        if box is not None:
+            cx = (int(box["left"]) + int(box["right"])) * 0.5
+            cy = (int(box["top"]) + int(box["bottom"])) * 0.5
+            # Left sidebar rail (`x <= 260`) or top navigation bar (`y <= 260`) holds
+            # page navigation entries, not the form's final submit button.
+            if cx <= 260 or cy <= 260:
+                return False
+        return True
+    return False
+
+
+def _next_non_wait_step_is_hashtags(steps: list[dict[str, Any]], start_idx: int) -> bool:
+    """Return True if the next non-`wait` step in `steps` is `add_hashtags` (with `#` prefix)."""
+    for j in range(start_idx + 1, len(steps)):
+        nxt = steps[j]
+        n_act = str(nxt.get("action", "")).strip()
+        if n_act == "wait":
+            continue
+        if n_act in ("add_hashtags", "type_tag"):
+            return nxt.get("prefix_hash") is not False
+        return False
+    return False
 
 
 def _can_batch_on_same_screen(step: dict[str, Any]) -> bool:
@@ -92,7 +137,14 @@ def _resolve_target_xy_with_memory(
     if vis_prob < min_visible_prob:
         return None, f"Target not visible (`{description}` visible_prob={vis_prob:.2f} < {min_visible_prob:.2f})"
 
-    if conf >= min_confidence:
+    # Borderline rescue: when JEV sees the control clearly (vis_prob >= 0.72), allow up to 0.06
+    # margin below min_confidence (e.g. 0.59 vs 0.60 on hover-style cover boxes) without failing.
+    eff_min_conf = (
+        max(0.54, min_confidence - 0.06)
+        if vis_prob >= max(min_visible_prob, 0.72)
+        else min_confidence
+    )
+    if conf >= eff_min_conf:
         pbox = t_res.get("pixel_box")
         if site and target_id and pbox:
             site_memory.remember(
@@ -132,17 +184,73 @@ def _resolve_target_xy_with_memory(
     )
 
 
+def _invoke_hashtags_compat(
+    tags: list[str],
+    *,
+    site: str | None = None,
+    confirm_key: str | None = None,
+    wait_ms: int = 420,
+    prefix_hash: bool | None = None,
+    trailing_space: bool | None = None,
+) -> dict[str, Any]:
+    """Resolve platform hashtag options and invoke `add_hashtags_impl` cleanly."""
+    eff_confirm, eff_prefix, eff_trailing = resolve_site_hashtag_defaults(
+        site=site,
+        confirm_key=confirm_key,
+        prefix_hash=prefix_hash,
+        trailing_space=trailing_space,
+    )
+    default_trailing = eff_confirm != "space"
+    if eff_prefix is True and eff_trailing == default_trailing:
+        return add_hashtags_impl(
+            tags=list(tags),
+            confirm_key=eff_confirm,
+            wait_ms=wait_ms,
+        )
+    return add_hashtags_impl(
+        tags=list(tags),
+        confirm_key=eff_confirm,
+        wait_ms=wait_ms,
+        site=site,
+        prefix_hash=eff_prefix,
+        trailing_space=eff_trailing,
+    )
+
+
 def _actuate_located_step(
     step: dict[str, Any],
     center: dict[str, int],
     source_tag: str,
     speed_factor: float,
+    *,
+    site: str | None = None,
 ) -> dict[str, Any]:
     act = str(step.get("action", "")).strip()
     step_speed = float(step.get("speed_factor", speed_factor))
+    step_site = step.get("site") or site
+    hover_ms = int(step.get("hover_ms", 0))
 
     glide = xlib_glide(center["x"], center["y"], speed_factor=step_speed)
-    time.sleep(aim_settle_delay_s())
+    if act == "locate_and_hover":
+        dwell_ms = max(120, min(5000, hover_ms or 380))
+        time.sleep(lognormal_delay_s(float(dwell_ms), sigma=0.18))
+        out_hover: dict[str, Any] = {
+            "ok": True,
+            "action": act,
+            "target": step.get("target"),
+            "hovered_at": glide["to"],
+            "hover_ms": dwell_ms,
+            "coord_source": source_tag,
+        }
+        if step.get("refresh_map", True):
+            snap = extract_screen_dom()
+            out_hover["updated_screen_map"] = format_screen_map_payload(snap, include_hint=False)
+        return out_hover
+
+    if hover_ms > 0:
+        time.sleep(lognormal_delay_s(float(max(80, min(4000, hover_ms))), sigma=0.18))
+    else:
+        time.sleep(aim_settle_delay_s())
     xlib_button_click(
         button=str(step.get("button", "left")),
         clicks=int(step.get("clicks", 1)),
@@ -188,9 +296,22 @@ def _actuate_located_step(
 
     if act == "locate_and_fill":
         time.sleep(lognormal_delay_s(88.0, sigma=0.26, min_ms=48.0, max_ms=160.0))
-        text = str(step.get("text", ""))
+        raw_text = str(step.get("text", ""))
+        tags = step.get("hashtags") or []
         clear_first = bool(step.get("clear_first", True))
         press_enter = bool(step.get("press_enter", False))
+
+        # Normalize whitespace when text is immediately followed by hashtags:
+        # - Empty/whitespace-only text + hashtags -> "" (no leading space before #tag1)
+        # - Multiple trailing spaces ("标题   ") + hashtags -> collapse to single space ("标题 ")
+        if tags:
+            if not raw_text.strip():
+                text = ""
+            else:
+                text = re.sub(r"[ \t\u3000]{2,}$", " ", raw_text)
+        else:
+            text = raw_text
+
         if text or clear_first:
             fill_res = type_text_impl(
                 text=text,
@@ -199,17 +320,77 @@ def _actuate_located_step(
                 press_enter=press_enter,
             )
             out["typed_length"] = fill_res["length"]
-        tags = step.get("hashtags") or []
         if tags:
+            # Ensure strictly ONE space separates preceding non-empty text and `#tag1`
+            if text and not press_enter and not text[-1].isspace() and step.get("prefix_hash") is not False:
+                time.sleep(lognormal_delay_s(45.0, sigma=0.25, min_ms=25.0, max_ms=85.0))
+                send_human_key("space")
             time.sleep(lognormal_delay_s(95.0, sigma=0.26, min_ms=52.0, max_ms=170.0))
-            tag_res = add_hashtags_impl(
-                tags=list(tags),
-                confirm_key=step.get("confirm_key", "Return"),
+            tag_res = _invoke_hashtags_compat(
+                list(tags),
+                site=step_site,
+                confirm_key=step.get("confirm_key"),
                 wait_ms=int(step.get("hashtag_wait_ms", 420)),
+                prefix_hash=step.get("prefix_hash"),
+                trailing_space=step.get("trailing_space"),
             )
             out["added_hashtags"] = tag_res["added"]
         return out
 
+    return out
+
+
+def hover_screen_element(
+    element_id: int,
+    *,
+    speed_factor: float = SETTINGS.default_speed_factor,
+    offset_x: int = 0,
+    offset_y: int = 0,
+    hover_ms: int = 380,
+    refresh_map: bool = False,
+) -> dict[str, Any]:
+    """Glide onto `[#element_id]` via 2D Gaussian HumanMoveMouse and dwell to trigger hover UIs."""
+    snap = get_cached_screen_map()
+    if snap is None:
+        return {
+            "ok": False,
+            "action": "hover_element",
+            "error": "No Screen DOM cached yet. Call `get_screen_map` (or `extract_screen_map`) first.",
+        }
+    el = snap.get_element(int(element_id))
+    if el is None:
+        return {
+            "ok": False,
+            "action": "hover_element",
+            "error": f"Element #{element_id} not found in latest Screen DOM (1..{len(snap.elements)}).",
+        }
+
+    target_box = el.box
+    if offset_x or offset_y:
+        bw = max(8, el.box["right"] - el.box["left"])
+        bh = max(8, el.box["bottom"] - el.box["top"])
+        nl = max(3, min(snap.desktop_width - bw - 4, el.box["left"] + int(offset_x)))
+        nt = max(3, min(snap.desktop_height - bh - 4, el.box["top"] + int(offset_y)))
+        target_box = {"left": nl, "top": nt, "right": nl + bw, "bottom": nt + bh}
+
+    landing = sample_box_landing_point(target_box, snap.desktop_width, snap.desktop_height)
+    glide = xlib_glide(landing["x"], landing["y"], speed_factor=speed_factor)
+    dwell_ms = max(80, min(5000, int(hover_ms)))
+    time.sleep(lognormal_delay_s(float(dwell_ms), sigma=0.18))
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "action": "hover_element",
+        "element_id": el.id,
+        "element_text": el.text,
+        "hovered_at": glide["to"],
+        "hover_ms": dwell_ms,
+    }
+    if offset_x or offset_y:
+        out["offset"] = {"x": int(offset_x), "y": int(offset_y)}
+    if refresh_map:
+        new_snap = extract_screen_dom()
+        out["updated_screen_map"] = format_screen_map_payload(new_snap, include_hint=False)
     return out
 
 
@@ -221,10 +402,16 @@ def actuate_screen_element(
     speed_factor: float = SETTINGS.default_speed_factor,
     offset_x: int = 0,
     offset_y: int = 0,
+    hover_ms: int = 0,
     then_type_text: str | None = None,
     clear_first: bool = True,
     press_enter: bool = False,
     hashtags: list[str] | None = None,
+    confirm_key: str | None = None,
+    hashtag_wait_ms: int = 420,
+    prefix_hash: bool | None = None,
+    trailing_space: bool | None = None,
+    site: str | None = None,
     then_select_file: str | None = None,
     then_confirm_save: bool | None = None,
     allow_final_submit: bool = False,
@@ -244,7 +431,7 @@ def actuate_screen_element(
             "action": "click_element",
             "error": f"Element #{element_id} not found in latest Screen DOM (1..{len(snap.elements)}).",
         }
-    if not allow_final_submit and _is_guarded_submit_target(el.text):
+    if not allow_final_submit and _is_guarded_submit_target(el.text, box=el.box):
         return {
             "ok": False,
             "action": "click_element",
@@ -263,10 +450,16 @@ def actuate_screen_element(
         "button": button,
         "clicks": clicks,
         "speed_factor": speed_factor,
+        "hover_ms": hover_ms,
         "text": then_type_text or "",
         "clear_first": clear_first,
         "press_enter": press_enter,
         "hashtags": hashtags or [],
+        "confirm_key": confirm_key,
+        "hashtag_wait_ms": hashtag_wait_ms,
+        "prefix_hash": prefix_hash,
+        "trailing_space": trailing_space,
+        "site": site,
         "then_select_file": then_select_file,
         "then_confirm_save": then_confirm_save,
     }
@@ -279,12 +472,175 @@ def actuate_screen_element(
         target_box = {"left": nl, "top": nt, "right": nl + bw, "bottom": nt + bh}
 
     landing = sample_box_landing_point(target_box, snap.desktop_width, snap.desktop_height)
-    res = _actuate_located_step(step_like, landing, "screen_dom_gauss", speed_factor)
+    res = _actuate_located_step(step_like, landing, "screen_dom_gauss", speed_factor, site=site)
     res["element_id"] = el.id
     res["element_text"] = el.text
     if offset_x or offset_y:
         res["offset"] = {"x": int(offset_x), "y": int(offset_y)}
     return res
+
+
+def wait_until_text_local(
+    *,
+    text: str | None = None,
+    any_of: list[str] | None = None,
+    all_of: list[str] | None = None,
+    absent: list[str] | None = None,
+    region: dict[str, int] | None = None,
+    detail: str = "standard",
+    timeout_ms: int = 25000,
+    poll_ms: int = 850,
+    include_map: bool = False,
+    frame_provider=capture_native_pil,
+) -> dict[str, Any]:
+    """Poll live X11 screen locally via ONNX RapidOCR until text criteria match (zero JEV/LLM wait)."""
+    any_list = [s.strip() for s in (any_of or []) if s and s.strip()]
+    if text and text.strip():
+        any_list.append(text.strip())
+    all_list = [s.strip() for s in (all_of or []) if s and s.strip()]
+    absent_list = [s.strip() for s in (absent or []) if s and s.strip()]
+
+    if not any_list and not all_list and not absent_list:
+        return {"ok": False, "action": "wait_until_text", "error": "No text/any_of/all_of/absent specified"}
+
+    t_limit = max(300, min(120000, int(timeout_ms)))
+    p_wait = max(200, min(5000, int(poll_ms)))
+    deadline = time.monotonic() + (t_limit / 1000.0)
+    polls = 0
+    last_snap = None
+
+    while True:
+        polls += 1
+        frame = frame_provider()
+        snap = extract_screen_dom(
+            frame,
+            detail="high" if detail == "high" else "standard",
+            region=region,
+            update_cache=True,
+        )
+        last_snap = snap
+        haystack = "\n".join(el.text for el in snap.elements).lower()
+
+        matched_any = [t for t in any_list if t.lower() in haystack] if any_list else []
+        any_ok = (len(matched_any) > 0) if any_list else True
+        all_ok = all(t.lower() in haystack for t in all_list) if all_list else True
+        absent_ok = all(t.lower() not in haystack for t in absent_list) if absent_list else True
+
+        if any_ok and all_ok and absent_ok:
+            out: dict[str, Any] = {
+                "ok": True,
+                "action": "wait_until_text",
+                "matched": matched_any or all_list,
+                "polls": polls,
+                "snapshot_id": snap.snapshot_id,
+                "element_count": len(snap.elements),
+            }
+            if include_map:
+                out["rows_view"] = snap.rows_text
+            return out
+
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(p_wait / 1000.0)
+
+    return {
+        "ok": False,
+        "action": "wait_until_text",
+        "polls": polls,
+        "snapshot_id": last_snap.snapshot_id if last_snap else None,
+        "error": (
+            f"Timed out after {t_limit}ms waiting for text "
+            f"(any_of={any_list}, all_of={all_list}, absent={absent_list})."
+        ),
+    }
+
+
+def scroll_to_text_local(
+    *,
+    text: str | None = None,
+    any_of: list[str] | None = None,
+    exact: bool = False,
+    direction: str = "down",
+    notches: int = 5,
+    max_scrolls: int = 8,
+    target_xy: tuple[int, int] | None = None,
+    region: dict[str, int] | None = None,
+    detail: str = "standard",
+    then_click: bool = False,
+    offset_x: int = 0,
+    offset_y: int = 0,
+    settle_ms: int = 280,
+    speed_factor: float = SETTINGS.default_speed_factor,
+    allow_final_submit: bool = False,
+    frame_provider=capture_native_pil,
+) -> dict[str, Any]:
+    """Scroll locally and scan with ONNX RapidOCR until target text/number appears, optionally clicking it."""
+    targets = [s.strip() for s in (any_of or []) if s and s.strip()]
+    if text and text.strip():
+        targets.insert(0, text.strip())
+    if not targets:
+        return {"ok": False, "action": "scroll_to_text", "error": "No target `text` or `any_of` provided."}
+
+    limit = max(0, min(25, int(max_scrolls)))
+    step_notches = max(1, min(30, int(notches)))
+    wait_s = max(0.08, min(2.5, int(settle_ms) / 1000.0))
+    dir_norm = direction if direction in ("down", "up", "left", "right") else "down"
+
+    for attempt in range(limit + 1):
+        frame = frame_provider()
+        snap = extract_screen_dom(
+            frame,
+            detail="high" if detail == "high" else "standard",
+            region=region,
+            update_cache=True,
+        )
+        matches = find_matching_elements(snap, targets, exact=exact, near_xy=target_xy)
+        if matches:
+            chosen = matches[0]
+            out: dict[str, Any] = {
+                "ok": True,
+                "action": "scroll_to_text",
+                "found_element_id": chosen.id,
+                "found_text": chosen.text,
+                "center": chosen.center,
+                "scrolls": attempt,
+                "clicked": False,
+                "snapshot_id": snap.snapshot_id,
+            }
+            if then_click:
+                click_res = actuate_screen_element(
+                    chosen.id,
+                    speed_factor=speed_factor,
+                    offset_x=offset_x,
+                    offset_y=offset_y,
+                    allow_final_submit=allow_final_submit,
+                )
+                if not click_res.get("ok", False):
+                    return {
+                        **out,
+                        "ok": False,
+                        "halted_reason": click_res.get("halted_reason"),
+                        "error": click_res.get("error"),
+                    }
+                out["clicked"] = True
+                out["clicked_at"] = click_res.get("clicked_at")
+            return out
+
+        if attempt < limit:
+            xlib_scroll(
+                direction=dir_norm,  # type: ignore[arg-type]
+                notches=step_notches,
+                target_xy=target_xy if attempt == 0 else None,
+                speed_factor=speed_factor,
+            )
+            time.sleep(wait_s)
+
+    return {
+        "ok": False,
+        "action": "scroll_to_text",
+        "scrolls": limit,
+        "error": f"Target {targets} (exact={exact}) not found after {limit} `{dir_norm}` scrolls.",
+    }
 
 
 def execute_autonomous_goal_loop(
@@ -690,7 +1046,13 @@ def execute_smart_flow(
                                 "results": results,
                             }
 
-                        act_res = _actuate_located_step(g_step, center, src_tag, speed_factor)
+                        act_res = _actuate_located_step(
+                            g_step,
+                            center,
+                            src_tag,
+                            speed_factor,
+                            site=g_step.get("site") or site,
+                        )
                         act_res["step_index"] = g_i
                         act_res["batched_jev"] = True
                         act_res["duration_ms"] = round((time.perf_counter() - t_g) * 1000)
@@ -825,7 +1187,46 @@ def execute_smart_flow(
                         ),
                     }
 
-            elif act in ("locate_and_click", "locate_and_fill"):
+            elif act == "wait_until_text":
+                r = wait_until_text_local(
+                    text=step.get("text"),
+                    any_of=step.get("any_of"),
+                    all_of=step.get("all_of"),
+                    absent=step.get("absent"),
+                    region=step.get("region"),
+                    detail=str(step.get("detail", "standard")),
+                    timeout_ms=int(step.get("timeout_ms", 25000)),
+                    poll_ms=int(step.get("poll_ms", 850)),
+                    include_map=bool(step.get("include_map", False)),
+                    frame_provider=frame_provider,
+                )
+
+            elif act == "scroll_to_text":
+                txy_scroll = (
+                    resolve_xy(step["x"], step["y"], step_space)
+                    if (step.get("x") is not None and step.get("y") is not None)
+                    else None
+                )
+                r = scroll_to_text_local(
+                    text=step.get("text"),
+                    any_of=step.get("any_of"),
+                    exact=bool(step.get("exact", False)),
+                    direction=str(step.get("direction", "down")),
+                    notches=int(step.get("notches", 5)),
+                    max_scrolls=int(step.get("max_scrolls", 8)),
+                    target_xy=txy_scroll,
+                    region=step.get("region"),
+                    detail=str(step.get("detail", "standard")),
+                    then_click=bool(step.get("then_click", False)),
+                    offset_x=int(step.get("offset_x", 0)),
+                    offset_y=int(step.get("offset_y", 0)),
+                    settle_ms=int(step.get("settle_ms", 280)),
+                    speed_factor=step_speed,
+                    allow_final_submit=allow_final_submit,
+                    frame_provider=frame_provider,
+                )
+
+            elif act in ("locate_and_click", "locate_and_fill", "locate_and_hover"):
                 target_desc = str(step["target"])
                 target_mem_id = str(step.get("target_id") or target_desc)
                 frame = frame_provider()
@@ -871,7 +1272,13 @@ def execute_smart_flow(
                             "jev_target": t_res,
                         }
                     else:
-                        r = _actuate_located_step(step, center, src_tag, speed_factor)
+                        r = _actuate_located_step(
+                            step,
+                            center,
+                            src_tag,
+                            speed_factor,
+                            site=step_site,
+                        )
                         r["jev_latency_ms"] = insp["jev_latency_ms"]
                         r["confidence"] = t_res["confidence"]
 
@@ -902,10 +1309,22 @@ def execute_smart_flow(
                     snap,
                     query_filter=step.get("query_filter"),
                     include_boxes=bool(step.get("include_boxes", False)),
+                    include_hint=False,
                 )
                 r["action"] = "extract_screen_map"
                 if step.get("label"):
                     r["label"] = str(step["label"])
+
+            elif act == "hover_element":
+                elem_id = int(step.get("id") if step.get("id") is not None else step["element_id"])
+                r = hover_screen_element(
+                    elem_id,
+                    speed_factor=step_speed,
+                    offset_x=int(step.get("offset_x", 0)),
+                    offset_y=int(step.get("offset_y", 0)),
+                    hover_ms=int(step.get("hover_ms", 380)),
+                    refresh_map=bool(step.get("refresh_map", False)),
+                )
 
             elif act in ("click_element", "fill_element"):
                 elem_id = int(step.get("id") if step.get("id") is not None else step["element_id"])
@@ -916,6 +1335,7 @@ def execute_smart_flow(
                     speed_factor=step_speed,
                     offset_x=int(step.get("offset_x", 0)),
                     offset_y=int(step.get("offset_y", 0)),
+                    hover_ms=int(step.get("hover_ms", 0)),
                     then_type_text=(
                         str(step["text"])
                         if "text" in step
@@ -924,6 +1344,11 @@ def execute_smart_flow(
                     clear_first=bool(step.get("clear_first", True)),
                     press_enter=bool(step.get("press_enter", False)),
                     hashtags=step.get("hashtags"),
+                    confirm_key=step.get("confirm_key"),
+                    hashtag_wait_ms=int(step.get("hashtag_wait_ms", 420)),
+                    prefix_hash=step.get("prefix_hash"),
+                    trailing_space=step.get("trailing_space"),
+                    site=step_site,
                     then_select_file=step.get("then_select_file"),
                     then_confirm_save=step.get("then_confirm_save"),
                     allow_final_submit=allow_final_submit,
@@ -959,6 +1384,9 @@ def execute_smart_flow(
                 r = {"ok": True, "action": "move_mouse", **g}
             elif act == "click":
                 tx, ty = resolve_xy(step["x"], step["y"], step_space)
+                if not step.get("exact_pixel", False):
+                    sw, sh = screen_size()
+                    tx, ty = jitter_target_point(tx, ty, sw, sh)
                 g = xlib_glide(tx, ty, speed_factor=step_speed)
                 time.sleep(aim_settle_delay_s())
                 xlib_button_click(
@@ -984,18 +1412,25 @@ def execute_smart_flow(
                     speed_factor=step_speed,
                 )
             elif act == "type_text":
+                raw_txt = str(step.get("text", ""))
+                press_ent = bool(step.get("press_enter", False))
+                if not press_ent and raw_txt.strip() and _next_non_wait_step_is_hashtags(steps, idx):
+                    raw_txt = raw_txt.rstrip(" \t\r\n\u3000") + " "
                 r = type_text_impl(
-                    text=str(step.get("text", "")),
+                    text=raw_txt,
                     method=step.get("method", "paste"),
                     clear_first=bool(step.get("clear_first", False)),
-                    press_enter=bool(step.get("press_enter", False)),
+                    press_enter=press_ent,
                 )
             elif act in ("add_hashtags", "type_tag"):
                 tags = step.get("tags") or ([step["tag"]] if "tag" in step else [])
-                r = add_hashtags_impl(
-                    tags=tags,
-                    confirm_key=step.get("confirm_key", "Return"),
+                r = _invoke_hashtags_compat(
+                    tags=list(tags),
+                    site=step_site,
+                    confirm_key=step.get("confirm_key"),
                     wait_ms=int(step.get("wait_ms", 420)),
+                    prefix_hash=step.get("prefix_hash"),
+                    trailing_space=step.get("trailing_space"),
                 )
             elif act == "press_key":
                 r = press_key_impl(str(step["key"]))

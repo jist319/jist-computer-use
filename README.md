@@ -1,4 +1,4 @@
-# human-computer-use (v2.5.1)
+# human-computer-use (v2.6.0)
 
 面向 **Debian / Linux X11** 桌面的高速拟人鼠标轨迹 **Model Context Protocol (MCP) Server**（集成 **本地 ONNX `RapidOCR` 结构化屏幕 DOM** + **TypeSafe JEV `jev-1.14.0` 毫秒级视觉闭环定位** + **`HumanMoveMouse` 零 CDP 物理轨迹**），专为 **Google Antigravity** 等支持 MCP 的 AI Agent 设计。
 

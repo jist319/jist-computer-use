@@ -9,22 +9,23 @@ description: >-
   operating local Linux X11 GUI apps (Chrome, WPS, WeChat).
 ---
 
-# `human-computer-use` High-Speed Playbook (v2.5+)
+# `human-computer-use` High-Speed Playbook (v2.6+)
 
-`human-computer-use` combines three zero-CDP layers so desktop & creator-platform tasks run **5–10x faster** without returning heavy screenshots to the main LLM:
-1. **Local ONNX Screen DOM (`get_screen_map` / `click_element`, ~0.5s)**: Converts the live `2560x1600` X11 screen into a row-aligned, `[#ID]`-numbered structured text & table map via local `RapidOCR` (zero image tokens, zero pixel-guessing).
-2. **Hybrid TypeSafe JEV (`jev-1.14.0`) Autopilot (`jev_autopilot` / `run_smart_flow`, ~0.8s/step)**: Combines `RapidOCR` exact `[#ID]` text boxes with JEV `choice + box + noul` visual reasoning for unlabeled icons, popups, and autonomous multi-step menu navigation.
+`human-computer-use` combines three zero-CDP layers so desktop & creator-platform tasks run **5–12x faster** without returning heavy screenshots to the main LLM:
+1. **Local ONNX Screen DOM + Local Micro-Loops (`get_screen_map`, `click_element`, `wait_until_text`, `scroll_to_text`, `hover_element`, ~0.5s)**: Converts the live `2560x1600` X11 screen into a compact row-aligned `[#ID]` text & table map via local `RapidOCR` (zero image tokens), waits for upload completion locally, and scrolls long forms or time-picker drums (`18` / `07`) in 1 local step.
+2. **Hybrid TypeSafe JEV (`jev-1.14.0`) Autopilot (`jev_autopilot` / `run_smart_flow`, ~0.8s/step)**: Combines `RapidOCR` exact `[#ID]` text boxes with JEV `choice + box + noul` visual reasoning for unlabeled switches, hover-only cover boxes, popups, and autonomous multi-step menu navigation.
 3. **`HumanMoveMouse` Physical X11 Actuation**: `PCA + GMM` human trajectories, 2D Gaussian box landing, staggered `XTEST` key chords, and inertial wheel scrolling — **100% zero browser CDP / WebDriver traces**.
 
 ---
 
-## 1. Golden Rules: Eliminate 60-Second Screenshot Round-Trips!
+## 1. Golden Speed Rules (Avoid 45-Minute Multi-Turn Bottlenecks!)
 
 > [!IMPORTANT]
-> Sending a screenshot back to a high-reasoning main LLM costs **30–100 seconds** per turn!
-> - **Reading screen metrics / clicking visible buttons or tabs**: Call **`get_screen_map()`** (`~0.5s`, pure text!) -> read `rows_view` or call **`click_element(element_id=N, screenshot_after=false, refresh_map_after=true)`**. Pass `extra_icon_targets=["弹窗关闭按钮(×)"]` to `get_screen_map` if you also need unlabeled icons numbered!
-> - **Unfamiliar multi-step menus / pulling creator analytics (`拉取各平台数据`)**: Use **`jev_autopilot(..., screenshot_after=false)`** (single tab) or `{"action": "autonomous_goal", ...}` inside **`run_smart_flow(..., screenshot_after=false)`** (multi-tab sweep in 1 turn!). It navigates menus locally, auto-confirms OS GTK `保存(S)` dialogs (`downloaded_files` in `~/下载`), and returns `screen_map_rows` as pure text!
-> - **Known form-filling / video uploading (`多平台发作品`)**: Batch the entire upload + form fill into **ONE `run_smart_flow` call** (`dismiss_popup` -> `locate_and_click(..., then_select_file=...)` -> `wait_until` -> consecutive `locate_and_fill`).
+> 1. **Do NOT Read All 21 MCP Schema Files Up Front!** Almost every workflow needs only **`list_windows.json`** and **`run_smart_flow.json`** (plus `click_element.json` or `jev_autopilot.json` if called standalone). All `run_smart_flow` step schemas are documented right below in Section 4!
+> 2. **Delegate Heavy Multi-Platform Publishing to a Clean `self` Subagent**: If the current conversation already has large context (e.g. `>80k` tokens after writing/rendering video code) and the user asks to publish across multiple platforms, launch **`invoke_subagent(TypeName="self", Role="Multi-Platform Publisher", ...)`** with the staged file paths, exact per-platform title/tags/settings from `publish.md`, Chrome window hint, and target schedule times. A clean `~20k`-token subagent thinks in `3–5s/turn` instead of `25–60s/turn` and never hits `500k`-token auto-compaction!
+> 3. **Never Poll Uploads or Time Wheels Across LLM Turns**:
+>    - Waiting for video upload/transcode -> use **`{"action": "wait_until_text", "any_of": ["重新上传", "上传完成", "更换视频"], "timeout_ms": 45000}`** locally!
+>    - Scrolling to bottom settings or time-picker hour/minute wheels -> use **`{"action": "scroll_to_text", "text": "18", "exact": true, "x": 1500, "y": 1320, "then_click": true}`** locally!
 
 ---
 
@@ -93,38 +94,70 @@ Whenever you want direct control over an unfamiliar app or web page without scre
 
 ---
 
-## 4. Fast Pattern for Video / Post Publishing (多平台发作品)
+## 4. `run_smart_flow` Action Cheat Sheet & 5-Platform Creator Publishing Guide
 
+### A. Supported `steps` Inside `run_smart_flow(..., site="...", screenshot_after=false, allow_final_submit=...)`
+Every step supports `"optional": true` to continue smoothly if an element/popup is absent:
+- **Screen DOM & Local OCR Loops (Zero JEV / Zero Image Tokens)**:
+  - `{"action": "extract_screen_map", "label"?: "check", "query_filter"?: "定时 声明"}`
+  - `{"action": "click_element", "id": 18, "offset_x"?: 0, "offset_y"?: 0, "hover_ms"?: 0, "then_select_file"?: "/abs/file.png"}`
+  - `{"action": "fill_element", "id": 26, "text": "单句标题", "clear_first"?: true, "hashtags"?: ["AI编程", "涨知识", "AI", "科普"], "confirm_key"?: "auto", "prefix_hash"?: true}`
+  - `{"action": "hover_element", "id": 48, "offset_x"?: 0, "offset_y"?: 0, "hover_ms"?: 380, "refresh_map"?: true}`
+  - `{"action": "wait_until_text", "any_of": ["重新上传", "上传完成", "更换视频"], "absent"?: ["上传中"], "timeout_ms"?: 35000, "poll_ms"?: 850}`
+  - `{"action": "scroll_to_text", "text": "18", "exact"?: true, "direction"?: "down", "notches"?: 4, "max_scrolls"?: 8, "x"?: 1500, "y"?: 1320, "then_click"?: true}`
+- **Semantic JEV Vision Steps (For Unlabeled Icons, Switches, & Hover Cover Boxes)**:
+  - `{"action": "locate_and_hover", "target": "视频封面预览缩略图框", "hover_ms"?: 400, "refresh_map"?: true}`
+  - `{"action": "locate_and_click", "target": "定时发布右侧的开关按钮", "then_select_file"?: "/abs/a.mp4"}`
+  - `{"action": "locate_and_fill", "target": "填写标题的输入框", "target_id"?: "title", "text": "标题", "hashtags"?: ["话题1"]}`
+  - `{"action": "dismiss_popup", "optional": true}` / `{"action": "wait_until", "condition": "..."}`
+  - `{"action": "autonomous_goal", "goal": "...", "max_steps"?: 7}`
+- **Deterministic Desktop/Keyboard Steps**:
+  - `activate_window` (`window_id`), `open_chrome_tabs` (`urls`, `window_id`), `switch_tab` (`tab_index` 1–9), `click` (`x`, `y`), `move_mouse`, `scroll` (`direction`, `notches`, `x`, `y`), `type_text` (`text`, `clear_first`, `press_enter`), `add_hashtags` (`tags`, `site`, `confirm_key`, `prefix_hash`), `press_key` (`key`), `select_file_dialog` (`file_path`), `confirm_save_dialog`, `wait` (`ms`).
+
+### B. Five-Platform Publishing Pitfalls (Avoid Re-Tries!)
+1. **微信视频号 (`site: "channels"`)**:
+   - **Hashtags MUST use `space` (NEVER `Return`) with strictly ONE space between tags**: Always set `"site": "channels"` (which auto-selects `confirm_key="space"` and ensures strictly a single `' '` between `标题 #话题1 #话题2 #科普 ` with zero newlines!).
+   - **Two-Stage Cover Modal**: Clicking `上传封面` opens an **in-page crop modal first**, NOT an OS GTK file dialog! Do **not** put `then_select_file` on the outer `上传封面` button — click `上传封面` -> `wait 600ms` -> click the `+` upload area inside the modal with `then_select_file`.
+   - **Clear Auto-Detected City**: Click the auto-filled city (e.g. `深圳市`) -> wait `500ms` -> `extract_screen_map` / click `不显示位置`.
+2. **小红书 (`site: "xiaohongshu"`) & 快手 (`site: "kuaishou"`)**:
+   - **Hover-Revealed Cover Button**: Cover thumbnails hide `"更换封面"` / `"设置封面"` until hovered! Use `locate_and_hover` (or `hover_element` with `refresh_map: true`) over the cover preview before clicking `"更换封面"` / `"设置封面"`.
+   - **Unlabeled Switches (`原创声明`, `定时发布`)**: RapidOCR only sees the text label (`原创声明`), not the unlabeled graphical toggle switch on its right. Use `locate_and_click(target="原创声明右侧的开关")` or `get_screen_map(extra_icon_targets=["原创声明同一行右侧的开关", "定时发布同一行右侧的开关"])` instead of blind coordinate guessing!
+   - **Kuaishou 4-Hashtag Hard Limit**: Kuaishou web caps at **4 `#hashtags` max** (`1 core tag + #涨知识 #ai #科普`).
+3. **哔哩哔哩 (`site: "bilibili"`)**:
+   - **10 Tag Pills in 1 Step**: Focus the tag input box (`按回车键Enter创建标签`), send `BackSpace` to clear auto-generated tags, then run ONE `{"action": "add_hashtags", "site": "bilibili", "prefix_hash": false, "tags": ["标签1", ..., "涨知识", "AI", "科普"]}` step (~2.5s total!).
+   - **Local Upload Wait**: Use `wait_until_text(any_of=["上传完成", "更换视频"], timeout_ms=45000)` instead of multi-turn polling.
+4. **抖音 (`site: "douyin"`) & Scheduled Time Pickers (`定时发布`)**:
+   - When a date/time text input supports direct typing (`YYYY-MM-DD HH:MM`), `click_element(..., clear_first=true, then_type_text="2026-12-14 18:02", press_enter=true)` sets it in 1 step!
+   - When a platform opens hour/minute scroll wheels (`00..23` / `00..59`), use `scroll_to_text(text="18", exact=true, x=<hour_col_x>, y=<wheel_y>, then_click=true)` + `scroll_to_text(text="06", exact=true, x=<min_col_x>, y=<wheel_y>, then_click=true)` in a single `run_smart_flow`!
+
+### C. Example Single-Call Upload + Fill Macro
 ```json
 {
-  "site": "xiaohongshu",
+  "site": "channels",
   "allow_final_submit": false,
   "screenshot_after": false,
   "steps": [
-    {"action": "dismiss_popup"},
+    {"action": "dismiss_popup", "optional": true},
     {
       "action": "locate_and_click",
-      "target": "上传视频按钮或拖拽上传视频区域",
-      "target_id": "upload_video_btn",
-      "then_select_file": "/abs/path/to/video.mp4"
+      "target": "点此上传视频或拖拽上传视频区域",
+      "then_select_file": "/tmp/pub/video.mp4"
     },
     {
-      "action": "wait_until",
-      "condition": "作品标题输入框和正文描述输入框已经出现",
-      "timeout_ms": 15000
-    },
-    {
-      "action": "locate_and_fill",
-      "target": "填写标题的输入框",
-      "target_id": "title_input",
-      "text": "视频标题"
+      "action": "wait_until_text",
+      "any_of": ["视频描述", "短标题", "删除"],
+      "timeout_ms": 25000
     },
     {
       "action": "locate_and_fill",
-      "target": "填写作品正文描述的编辑区域",
-      "target_id": "desc_input",
-      "text": "正文文案内容",
-      "hashtags": ["话题1", "话题2"]
+      "target": "添加描述的编辑框",
+      "text": "单句视频标题",
+      "hashtags": ["AI编程", "大模型", "程序员", "涨知识", "AI", "科普"]
+    },
+    {
+      "action": "locate_and_fill",
+      "target": "填写短标题的输入框",
+      "text": "6到16字短标题"
     },
     {"action": "extract_screen_map", "label": "post_fill_check"}
   ]

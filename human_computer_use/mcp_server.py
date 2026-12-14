@@ -60,8 +60,10 @@ SERVER_INSTRUCTIONS = (
     "`jev_autopilot(goal=..., screenshot_after=False)`. Hybrid Screen DOM + TypeSafe JEV (`jev-1.14.0` `choice + box`) "
     "autonomously clicks menus/sub-tabs/export buttons at ~0.8s/step locally, auto-confirms OS GTK `保存(S)` dialogs "
     "(returning `downloaded_files` in `~/下载`), and returns the final `screen_map_rows` text table! "
-    "3) ZERO-ROUND-TRIP SEMANTIC PIPELINE (`run_smart_flow`): Batch multi-step creator uploads/forms or multi-tab "
-    "`extract_screen_map` + `click_element` + `locate_and_fill` workflows into ONE `run_smart_flow` call. "
+    "3) ZERO-ROUND-TRIP SEMANTIC PIPELINE (`run_smart_flow`): Batch multi-step creator uploads/forms, local OCR text waits "
+    "(`wait_until_text`), local wheel/time-drum scrolling (`scroll_to_text`), hover-triggered cover buttons (`hover_element` / "
+    "`locate_and_hover`), and site-aware single-space `#hashtags` (`site='channels'` auto-uses `space` confirm; `site='bilibili'` "
+    "`prefix_hash=False` enters Return-separated tag pills) into ONE `run_smart_flow(screenshot_after=False)` call! "
     "4) PARALLEL TABS & 1-SECOND FILE PICKER: Use `open_chrome_tabs` (pass `window_id` when multiple Chrome windows exist) "
     "and ALWAYS use `select_file_dialog` (`Ctrl+L` path paste) instead of browsing GTK folders visually. "
     "5) COORDINATE SCALING & SAFETY: `screenshot` defaults to 1280x800 (`detail='standard'`) with auto-scaling; "
@@ -547,19 +549,33 @@ def type_text(
 @mcp.tool()
 def add_hashtags(
     tags: list[str],
-    confirm_key: Literal["Return", "space", "Tab"] = "Return",
+    confirm_key: Literal["Return", "space", "Tab", "auto"] = "auto",
     wait_ms: int = 420,
+    site: str | None = None,
+    prefix_hash: bool = True,
     screenshot_after: bool = False,
 ) -> list[ImageContent | TextContent]:
-    """Paste multiple #hashtags into creator studio editors (pauses wait_ms per tag for autocomplete popup, then confirms)."""
+    """Paste multiple #hashtags (or Bilibili tag pills when `prefix_hash=False`) with strict single-space separation (`site='channels'` / `confirm_key='space'` confirms each tag with 1 space and zero newlines)."""
 
     def _run(_seq: int) -> tuple[list[ImageContent | TextContent], dict[str, Any]]:
-        res = add_hashtags_impl(tags=tags, confirm_key=confirm_key, wait_ms=wait_ms)
+        res = add_hashtags_impl(
+            tags=tags,
+            confirm_key=confirm_key,
+            wait_ms=wait_ms,
+            site=site,
+            prefix_hash=prefix_hash,
+        )
         return format_result(res, screenshot_after=screenshot_after, settle_ms=160), res
 
     return _invoke_with_telemetry(
         "add_hashtags",
-        {"tags": tags, "confirm_key": confirm_key, "wait_ms": wait_ms},
+        {
+            "tags": tags,
+            "confirm_key": confirm_key,
+            "wait_ms": wait_ms,
+            "site": site,
+            "prefix_hash": prefix_hash,
+        },
         _run,
     )
 
@@ -679,7 +695,7 @@ def get_screen_map(
         )
         if jev_ms:
             payload["jev_icon_latency_ms"] = jev_ms
-        return json.dumps(payload, ensure_ascii=False, indent=2), {
+        return json.dumps(payload, ensure_ascii=False), {
             "ok": True,
             "element_count": payload["element_count"],
             "matched_count": payload["matched_count"],
@@ -707,21 +723,24 @@ def click_element(
     speed_factor: float = 2.6,
     offset_x: int = 0,
     offset_y: int = 0,
+    hover_ms: int = 0,
     then_type_text: str | None = None,
     clear_first: bool = True,
     press_enter: bool = False,
     hashtags: list[str] | None = None,
+    confirm_key: Literal["Return", "space", "Tab", "auto"] | None = None,
+    site: str | None = None,
     then_select_file: str | None = None,
     refresh_map_after: bool = True,
     screenshot_after: bool = False,
     allow_final_submit: bool = False,
 ) -> list[ImageContent | TextContent]:
     """
-    Click (and optionally fill/upload/save) `[#element_id]` from `get_screen_map` via 2D Gaussian HumanMoveMouse!
+    Click (and optionally hover/fill/upload/save) `[#element_id]` from `get_screen_map` via 2D Gaussian HumanMoveMouse!
 
     - Zero pixel-guessing errors: lands inside `#element_id`'s exact native bounding box.
-    - Use `offset_y` / `offset_x` when clicking an icon/thumbnail card positioned adjacent to its text caption
-      (e.g. `offset_y=-120` to click a Google Docs `+` template card directly above `#ID 空白文档`).
+    - Use `offset_y` / `offset_x` when clicking an icon/thumbnail/switch adjacent to its text caption.
+    - Pass `site="channels"` (or `confirm_key="space"`) when filling WeChat Channels `#hashtags` so tags are confirmed with strictly 1 space and zero newlines.
     - When `refresh_map_after=True` and `screenshot_after=False` (default), returns the updated
       structured text Screen Map in ~0.5s so the LLM can keep acting in pure text without 60s image waits!
     """
@@ -734,17 +753,20 @@ def click_element(
             speed_factor=speed_factor,
             offset_x=offset_x,
             offset_y=offset_y,
+            hover_ms=hover_ms,
             then_type_text=then_type_text,
             clear_first=clear_first,
             press_enter=press_enter,
             hashtags=hashtags,
+            confirm_key=confirm_key,
+            site=site,
             then_select_file=then_select_file,
             allow_final_submit=allow_final_submit,
         )
         if res.get("ok") and refresh_map_after:
             time.sleep(0.45)
             new_snap = extract_screen_dom()
-            res["updated_screen_map"] = format_screen_map_payload(new_snap)
+            res["updated_screen_map"] = format_screen_map_payload(new_snap, include_hint=False)
         return format_result(res, screenshot_after=screenshot_after, settle_ms=150), res
 
     return _invoke_with_telemetry(
@@ -755,6 +777,8 @@ def click_element(
             "clicks": clicks,
             "offset_x": offset_x,
             "offset_y": offset_y,
+            "hover_ms": hover_ms,
+            "site": site,
             "has_text": then_type_text is not None,
             "refresh_map_after": refresh_map_after,
             "screenshot_after": screenshot_after,
@@ -791,7 +815,7 @@ def jev_inspect(
             choices=choices,
             refine_low_confidence=refine_low_confidence,
         )
-        return json.dumps(res, ensure_ascii=False, indent=2), {
+        return json.dumps(res, ensure_ascii=False), {
             "ok": True,
             "jev_latency_ms": res["jev_latency_ms"],
             "target_count": len(res["targets"]),
@@ -828,8 +852,15 @@ def run_smart_flow(
     Semantic JEV & Screen DOM actions supported in `steps` (any step may include `"optional": true` to continue on missing elements):
     - `{"action": "extract_screen_map", "label"?: "xhs_overview", "query_filter"?: "曝光 观看 点赞"}`
       (Runs local ONNX RapidOCR in ~0.5s to return row-aligned text + `[#ID]`s without returning heavy images; set `screenshot_after=False` on `run_smart_flow` for pure-text multi-tab scraping!)
-    - `{"action": "click_element", "id": 14, "then_select_file"?: "/abs/a.mp4", "then_confirm_save"?: true}`
-    - `{"action": "fill_element", "id": 22, "text": "标题", "clear_first"?: true, "hashtags"?: ["话题1"]}`
+    - `{"action": "wait_until_text", "any_of"?: ["重新上传", "上传完成"], "absent"?: ["上传中"], "timeout_ms"?: 30000, "poll_ms"?: 850}`
+      (Polls locally via RapidOCR with ZERO JEV calls and ZERO LLM round-trips!)
+    - `{"action": "scroll_to_text", "text": "定时发布", "exact"?: false, "direction"?: "down", "notches"?: 5, "max_scrolls"?: 8, "x"?: 1400, "y"?: 900, "then_click"?: true}`
+      (Scrolls locally & scans via RapidOCR to find/click form sections or time-picker wheel numbers like `"18"` / `"07"` near `(x, y)` in 1 local step!)
+    - `{"action": "hover_element", "id": 48, "hover_ms"?: 380, "refresh_map"?: true}` / `{"action": "locate_and_hover", "target": "视频封面预览框", "hover_ms"?: 400, "refresh_map"?: true}`
+      (Glides onto hover-triggered cover cards on Xiaohongshu/Kuaishou to reveal `"更换封面"` / `"设置封面"`!)
+    - `{"action": "click_element", "id": 14, "offset_x"?: 0, "offset_y"?: 0, "then_select_file"?: "/abs/a.mp4", "then_confirm_save"?: true}`
+    - `{"action": "fill_element", "id": 22, "text": "标题", "clear_first"?: true, "hashtags"?: ["话题1"], "confirm_key"?: "auto", "prefix_hash"?: true}`
+      (`site="channels"` auto-uses `confirm_key="space"` with strictly 1 space between `#tag1 #tag2` and zero newlines; `site="bilibili"` with `prefix_hash=false` enters Return-separated tag pills!)
     - `{"action": "autonomous_goal", "goal": "进入单篇作品数据明细列表，如有导出/下载表格按钮则点击并保存", "max_steps"?: 8}`
       (Hybrid Screen DOM + JEV `choice + box` autonomously inspects the screen every ~0.8s, picks exact `[#ID]` boxes or visual icons, and returns `screen_map_rows` + `downloaded_files`!)
     - `{"action": "dismiss_popup", "target"?: "遮挡弹窗的关闭按钮(×)或我知道了按钮"}` (clicks if visible, skips if absent)

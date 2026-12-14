@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -233,26 +234,114 @@ def type_text_impl(
     }
 
 
+_CHANNELS_SITE_ALIASES = frozenset(
+    {"channels", "weixin", "wechat", "wechat_channels", "视频号", "微信视频号"}
+)
+_BILIBILI_SITE_ALIASES = frozenset({"bilibili", "bili", "b站", "哔哩哔哩"})
+
+
+def normalize_hashtag_tokens(tags: list[str], *, strip_spaces: bool = True) -> list[str]:
+    """Normalize raw hashtag/tag inputs into clean individual tokens with zero surrounding `#` or spaces.
+
+    Safely splits accidental compound strings like `["#AI编程 #大模型"]` or `[" #AI编程 ", " #科普 "]`
+    into `["AI编程", "大模型"]` / `["AI编程", "科普"]` so pasted hashtags never carry embedded spaces.
+    """
+    cleaned: list[str] = []
+    for raw in tags or []:
+        if not raw:
+            continue
+        s = str(raw).strip()
+        if not s:
+            continue
+        # If multiple `#tag` items were passed in a single string, split on `#` boundaries
+        parts = [p for p in re.split(r"(?:^|\s+)#+", s) if p.strip()] if "#" in s else [s]
+        for part in parts:
+            tok = part.strip().strip("#").strip()
+            if strip_spaces:
+                tok = re.sub(r"[\s\u3000]+", "", tok)
+            if tok:
+                cleaned.append(tok)
+    return cleaned
+
+
+def resolve_site_hashtag_defaults(
+    site: str | None,
+    confirm_key: str | None = None,
+    prefix_hash: bool | None = None,
+    trailing_space: bool | None = None,
+) -> tuple[Literal["Return", "space", "Tab"], bool, bool]:
+    """Resolve platform-safe hashtag confirmation key, `#` prefix, and single-space separator rules.
+
+    - WeChat Channels (`channels` / `视频号`): pressing `Return` inserts a newline in the description
+      editor, so defaults to `confirm_key="space"` with `trailing_space=False` (each tag is confirmed
+      by a single `space` keystroke, guaranteeing strictly ONE space between `#tag1 #tag2`).
+    - Bilibili (`bilibili` / `B站`) when `prefix_hash=False`: tag input box creates a pill on `Return`
+      and clears the field, so `trailing_space=False`.
+    """
+    site_key = (site or "").strip().lower()
+    is_channels = site_key in _CHANNELS_SITE_ALIASES
+    is_bili = site_key in _BILIBILI_SITE_ALIASES
+
+    eff_prefix = True if prefix_hash is None else bool(prefix_hash)
+    if confirm_key is None or confirm_key == "auto":
+        eff_confirm: Literal["Return", "space", "Tab"] = "space" if is_channels else "Return"
+    elif confirm_key in ("Return", "space", "Tab"):
+        eff_confirm = confirm_key  # type: ignore[assignment]
+    else:
+        eff_confirm = "space" if is_channels else "Return"
+
+    if trailing_space is not None:
+        eff_trailing = bool(trailing_space) and (eff_confirm != "space")
+    else:
+        # CRITICAL: When confirm_key == "space", that single space keystroke already both confirms
+        # the topic and inserts the single `' '` separator before the next `#tag` — NEVER emit a 2nd space!
+        eff_trailing = (eff_confirm != "space") and eff_prefix and not (is_bili and not eff_prefix)
+
+    return eff_confirm, eff_prefix, eff_trailing
+
+
 def add_hashtags_impl(
     tags: list[str],
-    confirm_key: Literal["Return", "space", "Tab"] = "Return",
+    confirm_key: Literal["Return", "space", "Tab", "auto"] = "Return",
     wait_ms: int = 420,
+    *,
+    site: str | None = None,
+    prefix_hash: bool | None = None,
+    trailing_space: bool | None = None,
 ) -> dict[str, Any]:
+    """Type normalized `#hashtags` (or tag pills) with strict single-space separation.
+
+    When `confirm_key="space"` (or `site="channels"` with `confirm_key="auto"`):
+    - Pastes `#<clean_tag>` with zero leading/trailing whitespace.
+    - Waits `wait_ms` (with physiological log-normal jitter) for inline topic recognition.
+    - Presses `space` ONCE (never twice), preventing newlines while guaranteeing strictly
+      one `' '` character between consecutive `#tag1 #tag2` tokens.
+    """
+    eff_confirm, eff_prefix, eff_trailing = resolve_site_hashtag_defaults(
+        site=site,
+        confirm_key=confirm_key,
+        prefix_hash=prefix_hash,
+        trailing_space=trailing_space,
+    )
+    clean_tokens = normalize_hashtag_tokens(tags, strip_spaces=eff_prefix)
     added: list[str] = []
-    for raw_tag in tags:
-        clean = raw_tag.strip().lstrip("#")
-        if not clean:
-            continue
-        paste_clipboard_text(f"#{clean}")
+    for clean in clean_tokens:
+        token = f"#{clean}" if eff_prefix else clean
+        paste_clipboard_text(token)
         # Log-normal human wait jitter per tag (eliminates flat constant-interval signature)
         time.sleep(hashtag_popup_wait_s(wait_ms))
-        send_human_key(confirm_key)
+        send_human_key(eff_confirm)
         time.sleep(lognormal_delay_s(96.0, sigma=0.28, min_ms=56.0, max_ms=175.0))
-        if confirm_key != "space":
+        if eff_confirm != "space" and eff_trailing:
             send_human_key("space")
             time.sleep(lognormal_delay_s(64.0, sigma=0.30, min_ms=35.0, max_ms=130.0))
-        added.append(f"#{clean}")
-    return {"ok": True, "action": "add_hashtags", "added": added}
+        added.append(token)
+    return {
+        "ok": True,
+        "action": "add_hashtags",
+        "confirm_key": eff_confirm,
+        "added": added,
+    }
 
 
 def press_key_impl(key: str) -> dict[str, Any]:

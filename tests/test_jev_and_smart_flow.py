@@ -433,3 +433,198 @@ def test_autonomous_goal_loop_navigates_multiple_steps_without_llm_roundtrip(
     assert flow_res["results"][0].get("optional_skipped") is True
     assert flow_res["results"][1]["status"] == "goal_complete"
     assert len(clicks) == 1
+
+
+def test_space_confirmed_hashtags_guarantee_strict_single_space_and_no_newlines(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify WeChat Channels (`site='channels'` / `confirm_key='space'`) produces strictly ONE space
+    between adjacent `#hashtags` (and between preceding title text and `#tag1`), with ZERO newlines
+    and ZERO double spaces across all input variations.
+    """
+    from human_computer_use import desktop_ops, screen_dom
+
+    settings = _make_test_settings(tmp_path)
+    tlog = TelemetryLogger(settings)
+
+    els, rows_txt = screen_dom.group_elements_into_rows(
+        [
+            {"text": "添加描述", "box": {"left": 1250, "top": 660, "right": 1850, "bottom": 760}},
+        ]
+    )
+    snap = screen_dom.ScreenMapSnapshot(
+        snapshot_id="dom-channels-tags",
+        created_mono=1.0,
+        desktop_width=2560,
+        desktop_height=1600,
+        ocr_ms=10,
+        elements=els,
+        rows_text=rows_txt,
+    )
+    monkeypatch.setattr(screen_dom, "LAST_SCREEN_MAP", snap)
+    monkeypatch.setattr(
+        smart_flow,
+        "xlib_glide",
+        lambda x, y, speed_factor=2.6: {"from": {"x": 10, "y": 10}, "to": {"x": x, "y": y}, "duration_ms": 5},
+    )
+    monkeypatch.setattr(smart_flow, "xlib_button_click", lambda button="left", clicks=1: None)
+    # Speed up micro-sleeps in unit test
+    monkeypatch.setattr(desktop_ops.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(smart_flow.time, "sleep", lambda _s: None)
+
+    editor_buf: list[str] = []
+
+    def _fake_paste(txt: str) -> None:
+        editor_buf.append(txt)
+
+    def _fake_key(key: str) -> str:
+        k = key.lower()
+        if k == "ctrl+a":
+            return "xtest_staggered"
+        if k == "backspace":
+            editor_buf.clear()
+            return "xtest_staggered"
+        if k == "space":
+            editor_buf.append(" ")
+            return "xtest_staggered"
+        if k == "return":
+            editor_buf.append("\n")
+            return "xtest_staggered"
+        return "xtest_staggered"
+
+    monkeypatch.setattr(desktop_ops, "paste_clipboard_text", _fake_paste)
+    monkeypatch.setattr(desktop_ops, "send_human_key", _fake_key)
+    monkeypatch.setattr(smart_flow, "send_human_key", _fake_key)
+
+    # Case 1: fill_element on site="channels" with NO trailing space in title + messy compound tags
+    res1 = smart_flow.execute_smart_flow(
+        [
+            {
+                "action": "fill_element",
+                "id": 1,
+                "text": "测试全绿就敢上线",
+                "hashtags": [" #AI编程 ", "#大模型", "#程序员 #人工智能", "涨知识", "AI", "科普"],
+            }
+        ],
+        site="channels",
+        telemetry=tlog,
+    )
+    assert res1["ok"] is True
+    rendered1 = "".join(editor_buf)
+    assert rendered1 == "测试全绿就敢上线 #AI编程 #大模型 #程序员 #人工智能 #涨知识 #AI #科普 "
+    assert "\n" not in rendered1
+    assert "  " not in rendered1
+
+    # Case 2: fill_element on site="channels" with MULTIPLE trailing spaces in title ("   ")
+    res2 = smart_flow.execute_smart_flow(
+        [
+            {
+                "action": "fill_element",
+                "id": 1,
+                "text": "测试全绿就敢上线   ",
+                "hashtags": ["AI编程", "大模型", "科普"],
+            }
+        ],
+        site="channels",
+        telemetry=tlog,
+    )
+    assert res2["ok"] is True
+    rendered2 = "".join(editor_buf)
+    assert rendered2 == "测试全绿就敢上线 #AI编程 #大模型 #科普 "
+    assert "  " not in rendered2
+
+    # Case 3: Separate `type_text` -> `wait` -> `add_hashtags` steps on site="channels"
+    res3 = smart_flow.execute_smart_flow(
+        [
+            {"action": "type_text", "clear_first": True, "text": "单句标题无空格"},
+            {"action": "wait", "ms": 50},
+            {"action": "add_hashtags", "tags": ["#AI编程", "#涨知识", "#科普"]},
+        ],
+        site="channels",
+        telemetry=tlog,
+    )
+    assert res3["ok"] is True
+    rendered3 = "".join(editor_buf)
+    assert rendered3 == "单句标题无空格 #AI编程 #涨知识 #科普 "
+    assert "  " not in rendered3 and "\n" not in rendered3
+
+    # Case 4: Bilibili tag pills (`site="bilibili"`, `prefix_hash=False`) -> no `#`, no trailing spaces
+    editor_buf.clear()
+    res4 = smart_flow.execute_smart_flow(
+        [
+            {
+                "action": "add_hashtags",
+                "prefix_hash": False,
+                "tags": ["人工智能", "涨知识", "AI", "科普"],
+            }
+        ],
+        site="bilibili",
+        telemetry=tlog,
+    )
+    assert res4["ok"] is True
+    assert "".join(editor_buf) == "人工智能\n涨知识\nAI\n科普\n"
+
+
+def test_borderline_jev_confidence_rescued_when_highly_visible(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A hover-style cover box with `visible_prob=0.89` and `confidence=0.59` (vs 0.60 threshold)
+    must succeed instead of aborting the flow over a 0.01 margin.
+    """
+    settings = _make_test_settings(tmp_path)
+    tlog = TelemetryLogger(settings)
+
+    def _borderline_handler(_req: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            json={
+                "model": "jev-1.14.0",
+                "answers": {
+                    "t0_vis": {"type": "noul", "noul": 0.89},
+                    "t0_box": {
+                        "type": "box",
+                        "box": {"left": 0.40, "top": 0.55, "right": 0.48, "bottom": 0.65},
+                        "confidence": 0.59,
+                    },
+                    "zoom_box": {
+                        "type": "box",
+                        "box": {"left": 0.42, "top": 0.42, "right": 0.58, "bottom": 0.58},
+                        "confidence": 0.59,
+                    },
+                    "__safety_wall": {"type": "noul", "noul": 0.01},
+                },
+            },
+        )
+
+    jev = JevClient(
+        settings=settings,
+        telemetry=tlog,
+        http_client=httpx2.Client(transport=httpx2.MockTransport(_borderline_handler)),
+    )
+    hovered: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        smart_flow,
+        "xlib_glide",
+        lambda x, y, speed_factor=2.6: (
+            hovered.append((x, y))
+            or {"from": {"x": 100, "y": 100}, "to": {"x": x, "y": y}, "duration_ms": 8}
+        ),
+    )
+    monkeypatch.setattr(smart_flow.time, "sleep", lambda _s: None)
+
+    res = smart_flow.execute_smart_flow(
+        [
+            {
+                "action": "locate_and_hover",
+                "target": "封面设置右侧的设置封面缩略图框",
+                "hover_ms": 200,
+                "refresh_map": False,
+            }
+        ],
+        site="kuaishou",
+        jev_client=jev,
+        telemetry=tlog,
+        frame_provider=lambda: PILImage.new("RGB", (2560, 1600)),
+    )
+    assert res["ok"] is True
+    assert len(hovered) == 1

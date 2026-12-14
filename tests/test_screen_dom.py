@@ -359,3 +359,150 @@ def test_jev_dom_choice_and_hybrid_autopilot_prefers_ocr_box(
     assert 2120 <= clicked_pts[0][0] <= 2260
     assert 280 <= clicked_pts[0][1] <= 324
     assert loop_res["sub_steps"][0]["matched_element_id"] == 2
+
+
+def test_submit_guard_allows_sidebar_upload_entry_and_blocks_final_submit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _ = _make_test_settings(tmp_path)
+    raw_items = [
+        # Douyin / Kuaishou left-sidebar upload entry buttons (`x <= 260`)
+        {"text": "发布视频", "box": {"left": 44, "top": 244, "right": 164, "bottom": 284}},
+        {"text": "发布作品", "box": {"left": 46, "top": 268, "right": 166, "bottom": 304}},
+        # Actual bottom form submit buttons (`x > 260, y > 260`)
+        {"text": "发布", "box": {"left": 920, "top": 1440, "right": 1060, "bottom": 1492}},
+        {"text": "立即投稿", "box": {"left": 960, "top": 1420, "right": 1120, "bottom": 1476}},
+    ]
+    els, rows_txt = screen_dom.group_elements_into_rows(raw_items)
+    snap = screen_dom.ScreenMapSnapshot(
+        snapshot_id="dom-guard-v26",
+        created_mono=1.0,
+        desktop_width=2560,
+        desktop_height=1600,
+        ocr_ms=8,
+        elements=els,
+        rows_text=rows_txt,
+    )
+    monkeypatch.setattr(screen_dom, "LAST_SCREEN_MAP", snap)
+    monkeypatch.setattr(
+        smart_flow,
+        "xlib_glide",
+        lambda x, y, speed_factor=2.6: {"from": {"x": 0, "y": 0}, "to": {"x": x, "y": y}, "duration_ms": 5},
+    )
+    monkeypatch.setattr(smart_flow, "xlib_button_click", lambda button="left", clicks=1: None)
+
+    # Sidebar entry buttons must NOT be blocked when allow_final_submit=False
+    assert smart_flow.actuate_screen_element(1, allow_final_submit=False)["ok"] is True
+    assert smart_flow.actuate_screen_element(2, allow_final_submit=False)["ok"] is True
+
+    # Form bottom submit buttons MUST be blocked when allow_final_submit=False
+    blocked_pub = smart_flow.actuate_screen_element(3, allow_final_submit=False)
+    assert blocked_pub["ok"] is False
+    assert blocked_pub["halted_reason"] == "final_submit_guarded"
+
+    blocked_bili = smart_flow.actuate_screen_element(4, allow_final_submit=False)
+    assert blocked_bili["ok"] is False
+    assert blocked_bili["halted_reason"] == "final_submit_guarded"
+
+
+def test_local_wait_until_text_scroll_to_text_and_hover_element(
+    tmp_path: Path, monkeypatch
+) -> None:
+    settings = _make_test_settings(tmp_path)
+    tlog = TelemetryLogger(settings)
+
+    frames_data = [
+        [{"text": "视频上传中 45%", "box": {"left": 800, "top": 400, "right": 1020, "bottom": 436}}],
+        [
+            {"text": "上传完成", "box": {"left": 800, "top": 400, "right": 940, "bottom": 436}},
+            {"text": "封面预览", "box": {"left": 700, "top": 650, "right": 820, "bottom": 740}},
+            {"text": "18", "box": {"left": 320, "top": 200, "right": 355, "bottom": 228}},
+        ],
+        [
+            {"text": "18", "box": {"left": 320, "top": 200, "right": 355, "bottom": 228}},
+            {"text": "18", "box": {"left": 1490, "top": 1310, "right": 1530, "bottom": 1342}},
+            {"text": "07", "box": {"left": 1580, "top": 1310, "right": 1620, "bottom": 1342}},
+        ],
+    ]
+    state = {"idx": 0, "scrolls": 0}
+
+    def _fake_extract(frame=None, **_kw):
+        i = min(state["idx"], len(frames_data) - 1)
+        els, rows_txt = screen_dom.group_elements_into_rows(frames_data[i])
+        snap = screen_dom.ScreenMapSnapshot(
+            snapshot_id=f"dom-seq-{i}",
+            created_mono=1.0,
+            desktop_width=2560,
+            desktop_height=1600,
+            ocr_ms=9,
+            elements=els,
+            rows_text=rows_txt,
+        )
+        screen_dom.LAST_SCREEN_MAP = snap
+        if state["idx"] == 0:
+            state["idx"] = 1
+        return snap
+
+    def _fake_scroll(direction="down", notches=5, target_xy=None, speed_factor=2.8):
+        state["scrolls"] += 1
+        state["idx"] = 2
+        return {"ok": True, "action": "scroll", "notches": notches}
+
+    glided_to: list[tuple[int, int]] = []
+    monkeypatch.setattr(smart_flow, "extract_screen_dom", _fake_extract)
+    monkeypatch.setattr(smart_flow, "xlib_scroll", _fake_scroll)
+    monkeypatch.setattr(
+        smart_flow,
+        "xlib_glide",
+        lambda x, y, speed_factor=2.6: (
+            glided_to.append((x, y))
+            or {"from": {"x": 100, "y": 100}, "to": {"x": x, "y": y}, "duration_ms": 6}
+        ),
+    )
+    monkeypatch.setattr(smart_flow, "xlib_button_click", lambda button="left", clicks=1: None)
+    monkeypatch.setattr(smart_flow.time, "sleep", lambda _s: None)
+
+    res = smart_flow.execute_smart_flow(
+        [
+            # 1) Local RapidOCR wait until upload finishes (takes 2 polls, 0 JEV calls!)
+            {
+                "action": "wait_until_text",
+                "any_of": ["上传完成", "重新上传"],
+                "absent": ["上传中"],
+                "poll_ms": 200,
+                "timeout_ms": 3000,
+            },
+            # 2) Hover over cover preview (#2 in frame 1)
+            {"action": "hover_element", "id": 2, "hover_ms": 180},
+            # 3) Scroll time wheel at (1505, 1325) until "07" appears and click it
+            {
+                "action": "scroll_to_text",
+                "text": "07",
+                "exact": True,
+                "x": 1595,
+                "y": 1325,
+                "coordinate_space": "desktop",
+                "then_click": True,
+            },
+            # 4) Click "18" closest to time wheel (1505, 1325) rather than far-away (337, 214)
+            {
+                "action": "scroll_to_text",
+                "text": "18",
+                "exact": True,
+                "x": 1505,
+                "y": 1325,
+                "coordinate_space": "desktop",
+                "then_click": True,
+            },
+        ],
+        telemetry=tlog,
+        frame_provider=lambda: PILImage.new("RGB", (2560, 1600)),
+    )
+
+    assert res["ok"] is True
+    assert res["jev_calls"] == 0
+    assert res["results"][0]["polls"] == 2
+    assert state["scrolls"] == 1
+    # Last click ("18" near x=1505, y=1325) must hit the wheel box [1490..1530], NOT x≈337!
+    assert 1490 <= glided_to[-1][0] <= 1530
+    assert 1310 <= glided_to[-1][1] <= 1342

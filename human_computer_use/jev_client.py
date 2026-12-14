@@ -137,9 +137,9 @@ def compute_zoom_crop_window(
     desktop_w: int,
     desktop_h: int,
     pixel_box: dict[str, int],
-    min_crop: int = 420,
-    max_crop: int = 1100,
-    expand_factor: float = 2.6,
+    min_crop: int = 560,
+    max_crop: int = 1240,
+    expand_factor: float = 3.2,
 ) -> tuple[int, int, int, int]:
     """Compute a native-resolution crop window (x0, y0, x1, y1) around a coarse box."""
     bw = max(20, pixel_box["right"] - pixel_box["left"])
