@@ -7,6 +7,7 @@ import os
 import random
 import shutil
 import time
+from contextlib import nullcontext
 from typing import Any, Callable, Literal, TypeVar
 
 from mcp.server.mcpserver import MCPServer
@@ -14,10 +15,12 @@ from mcp.types import ImageContent, TextContent
 
 from . import __version__
 from .batch import execute_batch_steps
+from .concurrency import display_lock, get_other_claimed_windows, get_pinned_window
 from .config import SETTINGS, resolve_typesafe_api_key
 from .desktop_ops import (
     activate_window_impl,
     add_hashtags_impl,
+    ensure_pinned_window_focused,
     list_windows_data,
     open_chrome_tabs_impl,
     press_key_impl,
@@ -35,11 +38,16 @@ from .x11_driver import (
     ScreenshotDetail,
     capture_raw_jpeg_bytes,
     capture_screen,
+    ensure_virtual_viewer_open,
     format_result,
+    get_active_display,
+    is_pip_monitor_running,
+    is_virtual_display,
     pointer_pos,
     prewarm_controller,
     resolve_xy,
     screen_size,
+    switch_display_impl,
     xlib_button_click,
     xlib_drag,
     xlib_glide,
@@ -68,6 +76,10 @@ SERVER_INSTRUCTIONS = (
     "and ALWAYS use `select_file_dialog` (`Ctrl+L` path paste) instead of browsing GTK folders visually. "
     "5) COORDINATE SCALING & SAFETY: `screenshot` defaults to 1280x800 (`detail='standard'`) with auto-scaling; "
     "`get_screen_map` and `jev_inspect` return native desktop pixels (`coordinate_space='desktop'`). "
+    "6) ISOLATED BACKGROUND DESKTOP (`:99`) vs MAIN DESKTOP (`:1`): When `HCU_DISPLAY=:99` is active, all pointer, "
+    "focus, clipboard, and Chrome operations run on the isolated background TigerVNC desktop without touching the "
+    "user's physical mouse; call `switch_display('host')` ONLY when the user explicitly asks to operate an already-open "
+    "window on their main desktop (`:1`), and `switch_display('virtual')` to return to `:99`. "
     "NEVER attempt to solve, drag, or bypass CAPTCHAs/sliders; halt and ask the user. Stop before final "
     "'Publish' / 'Pay' / irreversible delete buttons unless explicitly requested."
 )
@@ -83,8 +95,12 @@ mcp = MCPServer(
 def collect_environment_diagnostics(log_tail_limit: int = 200) -> dict[str, Any]:
     """Check X11 display, required desktop binaries, JEV configuration, and recent log telemetry."""
     binaries = {}
-    for cmd in ("xdotool", "wmctrl", "xclip", "xprop"):
-        binaries[cmd] = shutil.which(cmd)
+    for cmd in ("xdotool", "wmctrl", "xclip", "xprop", "Xtigervnc", "openbox", "xtigervncviewer"):
+        binaries[cmd] = shutil.which(cmd) or (
+            os.path.expanduser(f"~/.local/bin/{cmd}")
+            if os.path.exists(os.path.expanduser(f"~/.local/bin/{cmd}"))
+            else None
+        )
     chrome_path = (
         "/opt/google/chrome/chrome"
         if os.path.exists("/opt/google/chrome/chrome")
@@ -92,7 +108,19 @@ def collect_environment_diagnostics(log_tail_limit: int = 200) -> dict[str, Any]
     )
     binaries["google-chrome"] = chrome_path
 
-    x11_info: dict[str, Any] = {"display": os.environ.get("DISPLAY")}
+    active_dpy = get_active_display()
+    x11_info: dict[str, Any] = {
+        "display": active_dpy,
+        "mode": "virtual_background" if is_virtual_display(active_dpy) else "host_physical",
+        "configured_default_display": SETTINGS.default_display or None,
+        "host_display": SETTINGS.host_display,
+        "auto_start_virtual_display": SETTINGS.auto_start_virtual_display,
+        "auto_open_viewer": SETTINGS.auto_open_viewer,
+        "pip_monitor_running": is_pip_monitor_running(active_dpy),
+        "virtual_chrome_user_data_dir": str(SETTINGS.virtual_chrome_user_data_dir),
+        "pinned_window_id": get_pinned_window(active_dpy),
+        "other_session_window_claims": get_other_claimed_windows(active_dpy),
+    }
     try:
         sw, sh = screen_size()
         cx, cy = pointer_pos()
@@ -142,17 +170,32 @@ def _invoke_with_telemetry(
     params: dict[str, Any],
     fn: Callable[[int], tuple[T, dict[str, Any]]],
     capture_error_shot: bool = True,
+    *,
+    use_display_lock: bool = True,
+    restore_pinned_window: bool = True,
 ) -> T:
     call_seq, idle_gap_ms = TELEMETRY.next_call_context()
     t0 = time.perf_counter()
+    lock_ctx = display_lock(get_active_display()) if use_display_lock else nullcontext(0)
     try:
-        ret_val, summary = fn(call_seq)
-        dur_ms = round((time.perf_counter() - t0) * 1000)
-        ok = bool(summary.get("ok", True))
-        err_msg = summary.get("error")
-        err_shot: str | None = None
-        if not ok and capture_error_shot:
-            err_shot = TELEMETRY.save_error_snapshot(capture_raw_jpeg_bytes, label=tool_name)
+        with lock_ctx as lock_wait_ms:
+            if use_display_lock:
+                ensure_virtual_viewer_open()
+                if restore_pinned_window:
+                    try:
+                        ensure_pinned_window_focused()
+                    except Exception as focus_exc:
+                        TELEMETRY.debug("Pinned window focus restore skipped: %s", focus_exc)
+            ret_val, summary = fn(call_seq)
+            if lock_wait_ms:
+                summary = dict(summary)
+                summary["lock_wait_ms"] = lock_wait_ms
+            dur_ms = round((time.perf_counter() - t0) * 1000)
+            ok = bool(summary.get("ok", True))
+            err_msg = summary.get("error")
+            err_shot: str | None = None
+            if not ok and capture_error_shot:
+                err_shot = TELEMETRY.save_error_snapshot(capture_raw_jpeg_bytes, label=tool_name)
         TELEMETRY.record_event(
             event="tool_call",
             tool=tool_name,
@@ -229,7 +272,13 @@ def get_cursor_position() -> str:
         data = {"ok": True, "x": cx, "y": cy, "desktop_width": sw, "desktop_height": sh}
         return json.dumps(data, ensure_ascii=False), data
 
-    return _invoke_with_telemetry("get_cursor_position", {}, _run, capture_error_shot=False)
+    return _invoke_with_telemetry(
+        "get_cursor_position",
+        {},
+        _run,
+        capture_error_shot=False,
+        restore_pinned_window=False,
+    )
 
 
 @mcp.tool()
@@ -244,7 +293,13 @@ def list_windows() -> str:
             "window_count": len(data["windows"]),
         }
 
-    return _invoke_with_telemetry("list_windows", {}, _run, capture_error_shot=False)
+    return _invoke_with_telemetry(
+        "list_windows",
+        {},
+        _run,
+        capture_error_shot=False,
+        restore_pinned_window=False,
+    )
 
 
 @mcp.tool()
@@ -269,6 +324,7 @@ def activate_window(
             "screenshot_after": screenshot_after,
         },
         _run,
+        restore_pinned_window=False,
     )
 
 
@@ -279,9 +335,10 @@ def open_chrome_tabs(
     wait_ms: int = 1200,
     window_id: int | None = None,
     window_title: str | None = None,
+    new_window: bool | None = None,
     screenshot_after: bool = True,
 ) -> list[ImageContent | TextContent]:
-    """Open multiple URLs concurrently in the user's running daily Chrome (locks onto target Chrome window_id/title when multiple Chrome windows exist)."""
+    """Open multiple URLs concurrently in Chrome (auto-spawns an isolated `--new-window` when another concurrent conversation already claims the open Chrome window, or pass `new_window=True` explicitly)."""
 
     def _run(_seq: int) -> tuple[list[ImageContent | TextContent], dict[str, Any]]:
         res = open_chrome_tabs_impl(
@@ -290,6 +347,7 @@ def open_chrome_tabs(
             wait_ms=wait_ms,
             window_id=window_id,
             window_title=window_title,
+            new_window=new_window,
         )
         return format_result(res, screenshot_after=screenshot_after, settle_ms=150), res
 
@@ -301,9 +359,11 @@ def open_chrome_tabs(
             "wait_ms": wait_ms,
             "window_id": window_id,
             "window_title": window_title,
+            "new_window": new_window,
             "screenshot_after": screenshot_after,
         },
         _run,
+        restore_pinned_window=False,
     )
 
 
@@ -976,6 +1036,27 @@ def jev_autopilot(
         },
         _run,
         capture_error_shot=False,
+    )
+
+
+@mcp.tool()
+def switch_display(display: str = "virtual") -> str:
+    """
+    Dynamically switch the active X11 desktop between the isolated background virtual desktop (`'virtual'` / `':99'`,
+    zero interference with the user's physical mouse/focus/clipboard) and the user's physical main desktop (`'host'` / `':1'`).
+    """
+
+    def _run(_seq: int) -> tuple[str, dict[str, Any]]:
+        res = switch_display_impl(display)
+        return json.dumps(res, ensure_ascii=False, indent=2), res
+
+    return _invoke_with_telemetry(
+        "switch_display",
+        {"display": display},
+        _run,
+        capture_error_shot=False,
+        use_display_lock=False,
+        restore_pinned_window=False,
     )
 
 

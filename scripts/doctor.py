@@ -27,11 +27,17 @@ def main() -> int:
     ok = True
     x11 = diag["x11"]
     if x11.get("connected"):
+        mode_tag = x11.get("mode", "host_physical")
         print(
-            f"[OK] X11 Display      : DISPLAY={x11.get('display')} "
+            f"[OK] X11 Display      : DISPLAY={x11.get('display')} [{mode_tag}] "
             f"({x11['desktop_width']}x{x11['desktop_height']}, "
             f"cursor=({x11['cursor']['x']}, {x11['cursor']['y']}))"
         )
+        if mode_tag == "virtual_background":
+            print(
+                f"     - Agent Chrome   : {x11.get('virtual_chrome_user_data_dir')} "
+                f"(host={x11.get('host_display')}, auto_wake={x11.get('auto_start_virtual_display')})"
+            )
     else:
         ok = False
         print(f"[FAIL] X11 Display    : DISPLAY={x11.get('display')} -> {x11.get('error')}")
@@ -63,7 +69,7 @@ def main() -> int:
 
     # Check required system binaries
     required_bins = ("xdotool", "wmctrl", "xclip")
-    optional_bins = ("xprop", "google-chrome")
+    optional_bins = ("xprop", "google-chrome", "Xtigervnc", "openbox", "xtigervncviewer")
     for b in required_bins:
         p = diag["binaries"].get(b)
         if p:

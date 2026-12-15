@@ -19,8 +19,12 @@ This repository implements **`human-computer-use`**, a high-speed human-trajecto
   - `jev_client.py`: TypeSafe JEV (`POST https://api.typesafe.ai/v1/systemone`, `jev-1.14.0`) multimodal client with `[280..1568]` image compliance, `noul + choice + box` parallel fan-out, Screen DOM `choice` fusion, Pass-2 native-resolution zoom refinement, CAPTCHA/login-wall detection, and `SiteMemoryStore` (`logs/site_memory.json`).
   - `smart_flow.py`: Closed-loop Hybrid Screen DOM + System-1 JEV + `HumanMoveMouse` semantic pipeline & autonomous goal executor (`run_smart_flow`, `jev_autopilot`, `click_element`) with same-screen multi-field batching and final-publish guardrails.
   - `batch.py`: Single-turn multi-step `run_batch` execution engine (including `click_element` / `fill_element`) with per-step telemetry and error snapshots.
-  - `mcp_server.py`: `MCPServer` instance and all 21 tool wrappers.
+  - `concurrency.py`: Reentrant cross-process `fcntl.flock` display mutex, cooperative upload-wait lock yielding, and per-session Chrome window pinning/auto-isolation.
+  - `mcp_server.py`: `MCPServer` instance and all 22 tool wrappers (including `switch_display`).
 - `scripts/`:
+  - `agent_desktop.sh`: Isolated `2560x1600x24` `TigerVNC (:99)` + `Openbox` + `xcompmgr` + `xdg-dbus-proxy` (`gnome-keyring` pass-through + Portal block) + NVIDIA Vulkan Chrome manager.
+  - `agent_monitor.py`: Non-focus-stealing `800x500` GTK3/Cairo Picture-in-Picture live monitor with virtual cursor trail and one-click takeover.
+  - `sync_chrome_google.py`: Surgical online Google/YouTube cookie sync from host Chrome with DICE `AccountReconcilor` protection.
   - `doctor.py`: Non-intrusive X11, JEV key, binary, trajectory, and MCP config health check.
   - `test_jev_vision.py`: Live X11 desktop JEV bounding-box benchmark (saves annotated preview to `logs/jev_last_preview.jpg` without moving cursor).
   - `log_report.py`: CLI analyzer for `logs/actions.jsonl` (quantifies local X11 execution ms, JEV API ms, and LLM vision/thinking wait gap ms).

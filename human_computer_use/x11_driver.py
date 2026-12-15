@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import fcntl
 import io
 import json
 import os
 import random
+import re
+import subprocess
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
-import humanmouse
 import mss
 import Xlib.display
 from mcp.server.mcpserver import Image
@@ -52,30 +55,213 @@ class CoordinateState:
 
 COORD_STATE = CoordinateState()
 _DPY: Xlib.display.Display | None = None
+_DPY_NAME: str | None = None
 _CONTROLLER_CACHE: dict[tuple[int, float, float, bool], Any] = {}
+
+_VIRTUAL_DISPLAY_ALIASES = frozenset({"virtual", "agent", "background", "bg", "sandbox"})
+_HOST_DISPLAY_ALIASES = frozenset({"host", "main", "primary", "physical", "user"})
+_DISPLAY_PATTERN = re.compile(r"^:\d+(?:\.\d+)?$")
+
+
+def get_active_display() -> str:
+    """Return the currently targeted X11 DISPLAY string (e.g. ':99' or ':1')."""
+    return (os.environ.get("DISPLAY") or SETTINGS.default_display or ":1").strip()
+
+
+def resolve_display_target(target: str) -> str:
+    """Resolve friendly display aliases ('virtual', 'host') or explicit ':N' display strings."""
+    raw = (target or "").strip()
+    low = raw.lower()
+    if low in _VIRTUAL_DISPLAY_ALIASES:
+        return (
+            SETTINGS.default_display
+            if (SETTINGS.default_display and SETTINGS.default_display != SETTINGS.host_display)
+            else ":99"
+        )
+    if low in _HOST_DISPLAY_ALIASES:
+        return SETTINGS.host_display or ":1"
+    if raw.isdigit():
+        return f":{raw}"
+    if not _DISPLAY_PATTERN.match(raw):
+        raise ValueError(
+            f"Invalid display '{target}'. Use ':99', ':1', 'virtual' (background desktop), or 'host' (main desktop)."
+        )
+    return raw
+
+
+def is_virtual_display(display: str | None = None) -> bool:
+    """Return True when targeting an isolated background X11 display rather than the user's host desktop."""
+    dpy = (display or get_active_display()).strip()
+    host = (SETTINGS.host_display or ":1").strip()
+    return bool(dpy) and dpy != host
+
+
+def _reset_display_connection() -> None:
+    global _DPY, _DPY_NAME
+    if _DPY is not None:
+        try:
+            _DPY.close()
+        except Exception:
+            pass
+    _DPY = None
+    _DPY_NAME = None
+
+
+def ensure_virtual_display_running(display: str | None = None) -> bool:
+    """Ensure the isolated TigerVNC/Openbox background desktop is running (MCP stdio-safe)."""
+    target = (display or get_active_display()).strip()
+    if not is_virtual_display(target):
+        return False
+    script_path = SETTINGS.project_root / "scripts" / "agent_desktop.sh"
+    if not script_path.is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            ["bash", str(script_path), "ensure", "--display", target],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15.0,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception as exc:
+        TELEMETRY.warning("Auto-start virtual display %s failed: %s", target, exc)
+        return False
+
+
+def is_pip_monitor_running(display: str | None = None) -> bool:
+    """Fast (<0.03ms) pure-Python check whether `agent_monitor.py` holds its singleton flock."""
+    target = (display or get_active_display()).strip()
+    safe_key = "".join(c if (c.isalnum() or c in "_.-") else "_" for c in target)
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    base = Path(xdg) / "hcu" if (xdg and os.path.isdir(xdg)) else Path(f"/tmp/hcu_uid{os.getuid()}")
+    lock_file = base / f"monitor_{safe_key}.lock"
+    if not lock_file.is_file():
+        return False
+    fd = -1
+    try:
+        fd = os.open(str(lock_file), os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def ensure_virtual_viewer_open(display: str | None = None) -> bool:
+    """Auto-open the non-focus-stealing PiP live monitor window on host `:1` if not already open."""
+    if not SETTINGS.auto_open_viewer:
+        return False
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return False
+    target = (display or get_active_display()).strip()
+    if not is_virtual_display(target):
+        return False
+    if is_pip_monitor_running(target):
+        return True
+
+    script_path = SETTINGS.project_root / "scripts" / "agent_desktop.sh"
+    if not script_path.is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            ["bash", str(script_path), "ensure-monitor", "--display", target],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception as exc:
+        TELEMETRY.debug("Auto-open PiP monitor skipped: %s", exc)
+        return False
 
 
 def get_display() -> Xlib.display.Display:
-    """Return a persistent X11 Display connection with automatic reconnect on socket failure."""
-    global _DPY
+    """Return a persistent X11 Display connection with auto-reconnect, display-switch tracking, and `:99` auto-wake."""
+    global _DPY, _DPY_NAME
+    display_env = get_active_display()
+
+    if _DPY is not None and _DPY_NAME != display_env:
+        _reset_display_connection()
+        COORD_STATE.has_screenshot = False
+
     if _DPY is not None:
         try:
             _DPY.screen().root.query_pointer()
             return _DPY
         except Exception as exc:
             TELEMETRY.warning("X11 Display connection lost (%s); reconnecting...", exc)
-            try:
-                _DPY.close()
-            except Exception:
-                pass
-            _DPY = None
+            _reset_display_connection()
 
-    display_env = os.environ.get("DISPLAY")
-    _DPY = Xlib.display.Display(display_env)
+    try:
+        _DPY = Xlib.display.Display(display_env)
+    except Exception as first_exc:
+        if SETTINGS.auto_start_virtual_display and is_virtual_display(display_env):
+            TELEMETRY.info(
+                "Virtual X11 DISPLAY=%s not running yet; auto-starting via agent_desktop.sh...",
+                display_env,
+            )
+            if ensure_virtual_display_running(display_env):
+                time.sleep(0.25)
+                _DPY = Xlib.display.Display(display_env)
+            else:
+                raise first_exc
+        else:
+            raise
+
+    _DPY_NAME = display_env
     sw = int(_DPY.screen().width_in_pixels)
     sh = int(_DPY.screen().height_in_pixels)
     TELEMETRY.info("Connected to X11 DISPLAY=%s (%dx%d)", display_env or "<default>", sw, sh)
     return _DPY
+
+
+def switch_display_impl(display: str) -> dict[str, Any]:
+    """Dynamically switch the active X11 target display between background ':99' and host ':1'."""
+    prev_display = get_active_display()
+    target_display = resolve_display_target(display)
+
+    os.environ["DISPLAY"] = target_display
+    _reset_display_connection()
+    COORD_STATE.has_screenshot = False
+
+    try:
+        dpy = get_display()
+        s = dpy.screen()
+        sw, sh = int(s.width_in_pixels), int(s.height_in_pixels)
+        cx, cy = pointer_pos()
+    except Exception as exc:
+        os.environ["DISPLAY"] = prev_display
+        _reset_display_connection()
+        return {
+            "ok": False,
+            "action": "switch_display",
+            "requested_display": target_display,
+            "active_display": prev_display,
+            "error": f"Failed to connect to DISPLAY={target_display}: {exc}",
+        }
+
+    return {
+        "ok": True,
+        "action": "switch_display",
+        "previous_display": prev_display,
+        "active_display": target_display,
+        "mode": "virtual_background" if is_virtual_display(target_display) else "host_physical",
+        "desktop_width": sw,
+        "desktop_height": sh,
+        "cursor": {"x": cx, "y": cy},
+    }
 
 
 def screen_size() -> tuple[int, int]:
@@ -96,6 +282,32 @@ def check_failsafe() -> None:
         )
 
 
+def _import_humanmouse() -> Any:
+    """Import `humanmouse` safely (its transitive `mouseinfo` dependency connects to DISPLAY at import time)."""
+    try:
+        import humanmouse as hm
+
+        return hm
+    except Exception:
+        if SETTINGS.auto_start_virtual_display and is_virtual_display():
+            ensure_virtual_display_running()
+            time.sleep(0.2)
+            import humanmouse as hm
+
+            return hm
+        prev = os.environ.get("DISPLAY")
+        if prev != SETTINGS.host_display and SETTINGS.host_display:
+            try:
+                os.environ["DISPLAY"] = SETTINGS.host_display
+                import humanmouse as hm
+
+                return hm
+            finally:
+                if prev is not None:
+                    os.environ["DISPLAY"] = prev
+        raise
+
+
 def get_controller(
     num_points: int = 50,
     jitter_amplitude: float = SETTINGS.default_jitter,
@@ -105,7 +317,8 @@ def get_controller(
     key = (num_points, round(jitter_amplitude, 3), round(speed_factor, 3), straight)
     ctrl = _CONTROLLER_CACHE.get(key)
     if ctrl is None:
-        ctrl = humanmouse.create_controller(
+        hm = _import_humanmouse()
+        ctrl = hm.create_controller(
             num_points=num_points,
             jitter_amplitude=jitter_amplitude,
             speed_factor=speed_factor,
@@ -387,7 +600,8 @@ def capture_raw_jpeg_bytes(
     quality: int = 65,
 ) -> bytes:
     """Capture a desktop JPEG without mutating COORD_STATE (used for diagnostic error snapshots)."""
-    with mss.MSS() as sct:
+    get_display()
+    with mss.MSS(display=get_active_display()) as sct:
         mon = sct.monitors[0]
         raw = sct.grab(mon)
         pil_img = PILImage.frombytes("RGB", raw.size, raw.rgb)
@@ -423,7 +637,8 @@ def capture_screen(
     mw = max(320, int(mw))
     mh = max(240, int(mh))
 
-    with mss.MSS() as sct:
+    get_display()
+    with mss.MSS(display=get_active_display()) as sct:
         mon = sct.monitors[0]
         raw = sct.grab(mon)
         pil_img = PILImage.frombytes("RGB", raw.size, raw.rgb)

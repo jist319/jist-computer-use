@@ -41,7 +41,10 @@ class PreparedJevImage:
 
 def capture_native_pil() -> PILImage.Image:
     """Capture the full native X11 desktop as an in-memory RGB PIL Image."""
-    with mss.MSS() as sct:
+    from .x11_driver import get_active_display, get_display
+
+    get_display()
+    with mss.MSS(display=get_active_display()) as sct:
         mon = sct.monitors[0]
         raw = sct.grab(mon)
         return PILImage.frombytes("RGB", raw.size, raw.rgb)

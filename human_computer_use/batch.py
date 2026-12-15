@@ -6,10 +6,12 @@ import random
 import time
 from typing import Any
 
+from .concurrency import yield_display_lock
 from .config import SETTINGS
 from .desktop_ops import (
     activate_window_impl,
     add_hashtags_impl,
+    ensure_pinned_window_focused,
     open_chrome_tabs_impl,
     press_key_impl,
     select_file_dialog_impl,
@@ -29,6 +31,7 @@ from .smart_flow import (
 from .x11_driver import (
     CoordinateSpace,
     capture_raw_jpeg_bytes,
+    get_active_display,
     resolve_xy,
     screen_size,
     xlib_button_click,
@@ -67,6 +70,9 @@ def execute_batch_steps(
                     urls=step.get("urls", []),
                     activate=bool(step.get("activate", True)),
                     wait_ms=int(step.get("wait_ms", 1000)),
+                    window_id=step.get("window_id"),
+                    window_title=step.get("window_title"),
+                    new_window=step.get("new_window"),
                 )
             elif act in ("switch_tab", "switch_chrome_tab"):
                 r = switch_chrome_tab_impl(
@@ -216,7 +222,14 @@ def execute_batch_steps(
                 )
             elif act == "wait":
                 ms = max(10, min(15000, int(step.get("ms", 500))))
-                time.sleep(ms / 1000.0)
+                if ms >= 1500:
+                    with yield_display_lock(
+                        get_active_display(),
+                        on_reacquire=ensure_pinned_window_focused,
+                    ):
+                        time.sleep(ms / 1000.0)
+                else:
+                    time.sleep(ms / 1000.0)
                 r = {"ok": True, "action": "wait", "ms": ms}
             else:
                 r = {"ok": False, "action": act, "error": f"Unknown batch action: {act}"}

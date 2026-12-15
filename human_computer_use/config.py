@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_INITIAL_HOST_DISPLAY = os.environ.get("DISPLAY", "").strip() or ":1"
 
 
 def parse_dotenv_file(env_path: Path) -> dict[str, str]:
@@ -97,6 +98,18 @@ class Settings:
     jev_refine_below_confidence: float = 0.78
     jev_safety_halt_prob: float = 0.72
     jev_timeout_sec: float = 15.0
+    default_display: str = ""
+    host_display: str = _INITIAL_HOST_DISPLAY
+    auto_start_virtual_display: bool = True
+    auto_open_viewer: bool = True
+    virtual_chrome_user_data_dir: Path = Path.home() / ".config" / "google-chrome-agent"
+    virtual_chrome_gpu_flags: str = (
+        "--ozone-platform=x11 --use-gl=angle --use-angle=vulkan "
+        "--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE "
+        "--ignore-gpu-blocklist --enable-gpu-rasterization"
+    )
+    display_lock_timeout_sec: float = 120.0
+    lock_dir: Path | None = None
 
     @property
     def server_log_path(self) -> Path:
@@ -121,6 +134,27 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
     raw_log_dir = os.environ.get("HCU_LOG_DIR", "").strip()
     log_dir = Path(raw_log_dir).expanduser().resolve() if raw_log_dir else (PROJECT_ROOT / "logs")
 
+    default_display = os.environ.get("HCU_DISPLAY", "").strip()
+    host_display = os.environ.get("HCU_HOST_DISPLAY", "").strip() or _INITIAL_HOST_DISPLAY
+    if default_display:
+        os.environ["DISPLAY"] = default_display
+
+    raw_chrome_dir = os.environ.get("HCU_CHROME_USER_DATA_DIR", "").strip()
+    chrome_user_data_dir = (
+        Path(raw_chrome_dir).expanduser().resolve()
+        if raw_chrome_dir
+        else (Path.home() / ".config" / "google-chrome-agent")
+    )
+    default_gpu_flags = (
+        "--ozone-platform=x11 --use-gl=angle --use-angle=vulkan "
+        "--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE "
+        "--ignore-gpu-blocklist --enable-gpu-rasterization"
+    )
+    chrome_gpu_flags = os.environ.get("HCU_CHROME_GPU_FLAGS", default_gpu_flags).strip()
+
+    raw_lock_dir = os.environ.get("HCU_LOCK_DIR", "").strip()
+    lock_dir = Path(raw_lock_dir).expanduser().resolve() if raw_lock_dir else None
+
     return Settings(
         project_root=PROJECT_ROOT,
         log_dir=log_dir,
@@ -144,6 +178,14 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
         ),
         jev_safety_halt_prob=_env_float("HCU_JEV_SAFETY_HALT_PROB", 0.72, minimum=0.2),
         jev_timeout_sec=_env_float("HCU_JEV_TIMEOUT_SEC", 15.0, minimum=2.0),
+        default_display=default_display,
+        host_display=host_display,
+        auto_start_virtual_display=_env_bool("HCU_AUTO_START_VIRTUAL_DISPLAY", True),
+        auto_open_viewer=_env_bool("HCU_AUTO_OPEN_VIEWER", True),
+        virtual_chrome_user_data_dir=chrome_user_data_dir,
+        virtual_chrome_gpu_flags=chrome_gpu_flags,
+        display_lock_timeout_sec=_env_float("HCU_DISPLAY_LOCK_TIMEOUT_SEC", 120.0, minimum=1.0),
+        lock_dir=lock_dir,
     )
 
 

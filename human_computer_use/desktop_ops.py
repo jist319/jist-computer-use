@@ -4,14 +4,21 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
 from pathlib import Path
 from typing import Any, Literal
 
+from .concurrency import (
+    get_other_claimed_windows,
+    get_pinned_window,
+    pin_session_window,
+)
+from .config import SETTINGS
 from .human_kinematics import hashtag_popup_wait_s, lognormal_delay_s
-from .x11_driver import xlib_key_chord
+from .x11_driver import get_active_display, get_display, is_virtual_display, xlib_key_chord
 
 DIALOG_KEYWORDS = (
     "打开",
@@ -79,6 +86,11 @@ def paste_clipboard_text(text: str) -> None:
 
 
 def list_windows_data() -> dict[str, Any]:
+    if SETTINGS.auto_start_virtual_display and is_virtual_display():
+        try:
+            get_display()
+        except Exception:
+            pass
     wmctrl_bin = shutil.which("wmctrl") or os.path.expanduser("~/.local/bin/wmctrl")
     active_id: int | None = None
     try:
@@ -161,6 +173,43 @@ def _is_x11_transient_dialog(window_id: int | None) -> bool:
         return False
 
 
+def _raise_and_focus_window(target_wid: int) -> None:
+    """Force both EWMH Pager activation (wmctrl -i -a, source=2), X11 stack raise, and Vulkan swapchain present."""
+    wmctrl_bin = shutil.which("wmctrl") or os.path.expanduser("~/.local/bin/wmctrl")
+    if wmctrl_bin and os.path.exists(wmctrl_bin):
+        subprocess.run(
+            [wmctrl_bin, "-i", "-a", hex(int(target_wid))],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    subprocess.run(
+        ["xdotool", "windowraise", str(target_wid)],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["xdotool", "windowactivate", "--sync", str(target_wid)],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    # Trigger a 1px relative motion event so Chromium's Vulkan X11 swapchain presents immediately on raise
+    subprocess.run(
+        ["xdotool", "mousemove_relative", "--", "1", "0"],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["xdotool", "mousemove_relative", "--", "-1", "0"],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def activate_window_impl(
     window_id: int | None = None,
     title: str | None = None,
@@ -185,13 +234,36 @@ def activate_window_impl(
     if target_wid is None:
         return {"ok": False, "error": "No matching window found"}
 
-    subprocess.run(
-        ["xdotool", "windowactivate", "--sync", str(target_wid)],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    _raise_and_focus_window(int(target_wid))
+    if matched_win is None or not is_file_picker_window(matched_win):
+        pin_session_window(target_wid, get_active_display())
     return {"ok": True, "activated_window_id": target_wid, "window": matched_win}
+
+
+def ensure_pinned_window_focused() -> int | None:
+    """Re-activate and raise this MCP session's pinned window if another session used the display."""
+    active_dpy = get_active_display()
+    pinned_wid = get_pinned_window(active_dpy)
+    if not pinned_wid:
+        return None
+
+    wdata = list_windows_data()
+    act_id = wdata.get("active_window_id")
+    wins_by_id = {w["window_id"]: w for w in wdata.get("windows", [])}
+    if pinned_wid not in wins_by_id:
+        pin_session_window(None, active_dpy)
+        return None
+
+    # Never steal focus away from an open GTK/Portal file chooser modal
+    if act_id is not None and act_id != pinned_wid:
+        act_win = wins_by_id.get(act_id)
+        if (act_win and is_file_picker_window(act_win)) or _is_x11_transient_dialog(act_id):
+            return act_id
+
+    if act_id != pinned_wid:
+        _raise_and_focus_window(int(pinned_wid))
+        time.sleep(0.12)
+    return pinned_wid
 
 
 def type_text_impl(
@@ -407,7 +479,14 @@ def select_file_dialog_impl(
     still_open = any(w["window_id"] == dialog_wid for w in list_windows_data()["windows"])
     if still_open:
         send_human_key("Return")
-        time.sleep(lognormal_delay_s(250.0, sigma=0.20, min_ms=180.0, max_ms=350.0))
+        time.sleep(lognormal_delay_s(260.0, sigma=0.20, min_ms=190.0, max_ms=360.0))
+
+    # Wait briefly for the GTK dialog window to finish unmapping so immediate OCR sees the page
+    unmap_deadline = time.monotonic() + 0.65
+    while time.monotonic() < unmap_deadline:
+        if not any(w["window_id"] == dialog_wid for w in list_windows_data()["windows"]):
+            break
+        time.sleep(0.08)
 
     return {
         "ok": True,
@@ -491,44 +570,158 @@ def confirm_save_dialog_impl(
     }
 
 
+def build_chrome_launch_command(
+    chrome_bin: str,
+    urls: list[str],
+    *,
+    display: str | None = None,
+    new_window: bool = False,
+) -> tuple[list[str], dict[str, str]]:
+    """Build display-aware Chrome command & environment (isolates `:99` profile + hardware GPU flags)."""
+    active_dpy = (display or get_active_display()).strip()
+    env = dict(os.environ)
+    env["DISPLAY"] = active_dpy
+    win_args = ["--new-window"] if new_window else []
+
+    if is_virtual_display(active_dpy):
+        env.pop("WAYLAND_DISPLAY", None)
+        env["XDG_SESSION_TYPE"] = "x11"
+        env["GTK_USE_PORTAL"] = "0"
+        nvidia_vk_icd = "/usr/share/vulkan/icd.d/nvidia_icd.json"
+        if not env.get("VK_ICD_FILENAMES") and os.path.isfile(nvidia_vk_icd):
+            env["VK_ICD_FILENAMES"] = nvidia_vk_icd
+        profile_dir = SETTINGS.virtual_chrome_user_data_dir
+        try:
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            first_run_marker = profile_dir / "First Run"
+            if not first_run_marker.exists():
+                first_run_marker.write_text("", encoding="utf-8")
+        except OSError:
+            pass
+
+        dpy_num = active_dpy.lstrip(":").split(".", 1)[0] or "99"
+        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        proxy_base = (
+            Path(xdg_runtime) / "hcu"
+            if (xdg_runtime and os.path.isdir(xdg_runtime))
+            else Path(f"/tmp/hcu_uid{os.getuid()}")
+        )
+        proxy_sock = proxy_base / f"dbus_proxy_{dpy_num}.sock"
+        if not proxy_sock.exists() and shutil.which("xdg-dbus-proxy"):
+            from .x11_driver import ensure_virtual_display_running
+
+            ensure_virtual_display_running(active_dpy)
+
+        gpu_args = shlex.split(SETTINGS.virtual_chrome_gpu_flags) if SETTINGS.virtual_chrome_gpu_flags else []
+        use_keyring_proxy = proxy_sock.exists()
+
+        password_args = [] if use_keyring_proxy else ["--password-store=basic"]
+        chrome_cmd = [
+            chrome_bin,
+            f"--user-data-dir={profile_dir}",
+            *password_args,
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--start-maximized",
+            *gpu_args,
+            *win_args,
+            *urls,
+        ]
+
+        if use_keyring_proxy:
+            # Filtered DBus proxy: unlocks gnome-keyring (v11 Cookies) while blocking xdg-desktop-portal!
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={proxy_sock}"
+            env["XDG_CURRENT_DESKTOP"] = "GNOME"
+            return chrome_cmd, env
+
+        env["XDG_CURRENT_DESKTOP"] = "Openbox"
+        dbus_bin = shutil.which("dbus-run-session")
+        has_running_agent_chrome = False
+        try:
+            proc = subprocess.run(
+                ["pgrep", "-u", str(os.getuid()), "-f", "--", f"--user-data-dir={profile_dir}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            has_running_agent_chrome = proc.returncode == 0
+        except Exception:
+            pass
+
+        if dbus_bin and not has_running_agent_chrome:
+            env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+            cmd = [dbus_bin, "--", *chrome_cmd]
+        else:
+            cmd = chrome_cmd
+        return cmd, env
+
+    return [chrome_bin, *win_args, *urls], env
+
+
+def _pick_preferred_chrome_window(chrome_wins: list[dict[str, Any]]) -> int | None:
+    if not chrome_wins:
+        return None
+    focused_chrome = [w for w in chrome_wins if w.get("focused")]
+    if focused_chrome:
+        return int(focused_chrome[0]["window_id"])
+    creator_kws = ("创作", "视频号", "抖音", "小红书", "快手", "bilibili", "哔哩")
+    creator_wins = [
+        w
+        for w in chrome_wins
+        if any(k in str(w.get("title", "")).lower() for k in creator_kws)
+    ]
+    return int((creator_wins[-1] if creator_wins else chrome_wins[-1])["window_id"])
+
+
 def open_chrome_tabs_impl(
     urls: list[str],
     activate: bool = True,
     wait_ms: int = 900,
     window_id: int | None = None,
     window_title: str | None = None,
+    new_window: bool | None = None,
 ) -> dict[str, Any]:
     clean_urls = [u.strip() for u in urls if u and u.strip()]
     if not clean_urls:
         return {"ok": False, "error": "No valid URLs provided"}
 
-    # Lock onto the intended Chrome window BEFORE opening tabs so dual-Chrome setups
-    # never attach tabs to one window and focus a different Chrome window.
-    target_wid: int | None = window_id
+    active_dpy = get_active_display()
     wdata = list_windows_data()
     chrome_wins = [
         w for w in wdata["windows"] if "google-chrome" in str(w.get("wm_class", "")).lower()
     ]
-    if target_wid is None and window_title:
-        for w in chrome_wins:
-            if window_title.lower() in str(w.get("title", "")).lower():
-                target_wid = w["window_id"]
-                break
-    if target_wid is None:
-        # Prefer currently focused Chrome window, else creator-related Chrome window, else latest Chrome window
-        focused_chrome = [w for w in chrome_wins if w.get("focused")]
-        if focused_chrome:
-            target_wid = focused_chrome[0]["window_id"]
-        elif chrome_wins:
-            creator_kws = ("创作", "视频号", "抖音", "小红书", "快手", "bilibili", "哔哩")
-            creator_wins = [
-                w
-                for w in chrome_wins
-                if any(k in str(w.get("title", "")).lower() for k in creator_kws)
-            ]
-            target_wid = (creator_wins[-1] if creator_wins else chrome_wins[-1])["window_id"]
+    before_chrome_wids = {int(w["window_id"]) for w in chrome_wins}
+    had_existing_chrome = bool(chrome_wins)
 
-    if target_wid is not None:
+    target_wid: int | None = window_id
+    effective_new_window = bool(new_window) if new_window is not None else False
+
+    if effective_new_window:
+        target_wid = None
+    else:
+        if target_wid is None and window_title:
+            for w in chrome_wins:
+                if window_title.lower() in str(w.get("title", "")).lower():
+                    target_wid = int(w["window_id"])
+                    break
+
+        if target_wid is None and chrome_wins:
+            other_claims = get_other_claimed_windows(active_dpy)
+            pinned_wid = get_pinned_window(active_dpy)
+            if pinned_wid in before_chrome_wids and pinned_wid not in other_claims:
+                target_wid = pinned_wid
+            else:
+                unclaimed = [w for w in chrome_wins if int(w["window_id"]) not in other_claims]
+                if unclaimed:
+                    target_wid = _pick_preferred_chrome_window(unclaimed)
+                elif new_window is None:
+                    # All existing Chrome windows belong to OTHER live conversation PIDs -> auto-spawn new window!
+                    effective_new_window = True
+                    target_wid = None
+                else:
+                    target_wid = _pick_preferred_chrome_window(chrome_wins)
+
+    if target_wid is not None and not effective_new_window:
         activate_window_impl(window_id=target_wid)
         time.sleep(0.08)
 
@@ -536,14 +729,42 @@ def open_chrome_tabs_impl(
     if not os.path.exists(chrome_bin):
         chrome_bin = shutil.which("google-chrome") or "google-chrome"
 
+    cmd, launch_env = build_chrome_launch_command(
+        chrome_bin,
+        clean_urls,
+        display=active_dpy,
+        new_window=effective_new_window,
+    )
     subprocess.Popen(
-        [chrome_bin, *clean_urls],
+        cmd,
+        env=launch_env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
-    if wait_ms > 0:
+
+    if not had_existing_chrome or effective_new_window:
+        deadline = time.monotonic() + max(3.0, min(8.0, wait_ms / 1000.0))
+        while time.monotonic() < deadline:
+            time.sleep(0.18)
+            post_wins = [
+                w
+                for w in list_windows_data()["windows"]
+                if "google-chrome" in str(w.get("wm_class", "")).lower()
+            ]
+            fresh = [w for w in post_wins if int(w["window_id"]) not in before_chrome_wids]
+            if fresh:
+                target_wid = int(fresh[-1]["window_id"])
+                break
+            if not had_existing_chrome and post_wins:
+                target_wid = int(post_wins[-1]["window_id"])
+                break
+    elif wait_ms > 0:
         time.sleep(min(8.0, wait_ms / 1000.0))
+
+    if target_wid is not None:
+        pin_session_window(target_wid, active_dpy)
+
     if activate:
         if target_wid is not None:
             activate_window_impl(window_id=target_wid)
@@ -552,8 +773,12 @@ def open_chrome_tabs_impl(
     return {
         "ok": True,
         "action": "open_chrome_tabs",
+        "display": active_dpy,
+        "isolated_profile": is_virtual_display(active_dpy),
+        "new_window": effective_new_window,
         "opened_count": len(clean_urls),
         "target_window_id": target_wid,
+        "pinned_window_id": get_pinned_window(active_dpy),
         "urls": clean_urls,
     }
 
