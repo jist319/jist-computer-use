@@ -104,9 +104,7 @@ class Settings:
     auto_open_viewer: bool = True
     virtual_chrome_user_data_dir: Path = Path.home() / ".config" / "google-chrome-agent"
     virtual_chrome_gpu_flags: str = (
-        "--ozone-platform=x11 --use-gl=angle --use-angle=vulkan "
-        "--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE "
-        "--ignore-gpu-blocklist --enable-gpu-rasterization"
+        "--ozone-platform=x11 --use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist"
     )
     display_lock_timeout_sec: float = 120.0
     lock_dir: Path | None = None
@@ -146,9 +144,7 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
         else (Path.home() / ".config" / "google-chrome-agent")
     )
     default_gpu_flags = (
-        "--ozone-platform=x11 --use-gl=angle --use-angle=vulkan "
-        "--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE "
-        "--ignore-gpu-blocklist --enable-gpu-rasterization"
+        "--ozone-platform=x11 --use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist"
     )
     chrome_gpu_flags = os.environ.get("HCU_CHROME_GPU_FLAGS", default_gpu_flags).strip()
 

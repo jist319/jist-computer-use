@@ -1,25 +1,24 @@
 #!/usr/bin/python3
-"""Sleek Picture-in-Picture (PiP) live monitor window for isolated background DISPLAY=:99.
+"""Ultra-fast 60 FPS Zero-Copy XShm Picture-in-Picture monitor & in-place takeover for DISPLAY=:99.
 
-Features:
-- Opens on host desktop (`DISPLAY=:1`) at `800x500` (16:10) in the bottom-right corner
-  with `focus_on_map=False` + `keep_above=True` so it NEVER steals keyboard focus while
-  staying visible above maximized IDE/browser windows.
-- Strictly read-only (ViewOnly): physical mouse passing over the PiP window never disturbs
-  the Agent's cursor on `:99`.
-- Draws `:99`'s live virtual cursor and recent `HumanMoveMouse` trajectory curve via Cairo.
-- Adaptive frame rate (15 FPS while Agent is active/moving, 3 FPS while idle, 0 FPS minimized).
-- HeaderBar controls: `[📌 置顶]` toggle and `[🖱️ 接管操作]` one-click interactive takeover.
+Architecture (eliminates GTK UI-thread stalls & VNC compression lag):
+- Captures `2560x1600` frames from `:99` via POSIX MIT-SHM (`XShmGetImage` in `libXext.so.6`,
+  ~1.3 ms/frame) mapped zero-copy into a persistent `cairo.ImageSurface` (`FORMAT_RGB24`).
+- Frame timer runs at `GLib.PRIORITY_LOW` (below `GDK_PRIORITY_EVENTS` and `GDK_PRIORITY_REDRAW`)
+  so GTK mouse/keyboard events and window repaints NEVER queue behind frame grabs!
+- In-place takeover (`[🖱️ 接管操作]` -> `[🟢 接管中 (点此退出)]`) injects mouse, wheel, keyboard,
+  host Chinese IME (`Gtk.IMMulticontext`), and `:1 <-> :99` clipboard sync directly via C
+  `libXtst.so.6` with 250 Hz motion coalescing.
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import fcntl
 import math
 import os
 import subprocess
-import sys
 import time
 from collections import deque
 from pathlib import Path
@@ -29,12 +28,404 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
+gi.require_version("Pango", "1.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+
+
+class _XShmSegmentInfo(ctypes.Structure):
+    _fields_ = [
+        ("shmseg", ctypes.c_ulong),
+        ("shmid", ctypes.c_int),
+        ("shmaddr", ctypes.c_void_p),
+        ("readOnly", ctypes.c_int),
+    ]
+
+
+class _XImage(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("xoffset", ctypes.c_int),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_void_p),
+        ("byte_order", ctypes.c_int),
+        ("bitmap_unit", ctypes.c_int),
+        ("bitmap_bit_order", ctypes.c_int),
+        ("bitmap_pad", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("bytes_per_line", ctypes.c_int),
+        ("bits_per_pixel", ctypes.c_int),
+        ("red_mask", ctypes.c_ulong),
+        ("green_mask", ctypes.c_ulong),
+        ("blue_mask", ctypes.c_ulong),
+    ]
+
+
+class X11ShmAndXTestEngine:
+    """Zero-copy MIT-SHM `2560x1600` frame grabber (~1.3ms) + C `libXtst` input injector."""
+
+    XK_Shift_L = 0xFFE1
+    XK_Control_L = 0xFFE3
+    ZPIXMAP = 2
+    IPC_PRIVATE = 0
+    IPC_CREAT = 0o1000
+    IPC_RMID = 0
+    ALL_PLANES = 0xFFFFFFFF
+
+    def __init__(self, display_name: str) -> None:
+        self.display_name = display_name
+        self._libc = ctypes.CDLL("libc.so.6")
+        self._x11 = ctypes.CDLL("libX11.so.6")
+        self._xext = ctypes.CDLL("libXext.so.6")
+        self._xtst = ctypes.CDLL("libXtst.so.6")
+        self._bind_signatures()
+
+        self._dpy = self._x11.XOpenDisplay(display_name.encode("utf-8"))
+        if not self._dpy:
+            raise RuntimeError(f"XOpenDisplay failed for {display_name}")
+
+        self._screen = int(self._x11.XDefaultScreen(self._dpy))
+        self._root = int(self._x11.XRootWindow(self._dpy, self._screen))
+        self._visual = self._x11.XDefaultVisual(self._dpy, self._screen)
+        self._depth = int(self._x11.XDefaultDepth(self._dpy, self._screen))
+        self.width = int(self._x11.XDisplayWidth(self._dpy, self._screen))
+        self.height = int(self._x11.XDisplayHeight(self._dpy, self._screen))
+
+        self._shminfo = _XShmSegmentInfo()
+        self._ximg = None
+        self._raw_buf = None
+        self.surface: cairo.ImageSurface | None = None
+        self._init_shm_surface(self.width, self.height)
+
+        self._shift_kc = int(self._x11.XKeysymToKeycode(self._dpy, self.XK_Shift_L))
+        self._ctrl_kc = int(self._x11.XKeysymToKeycode(self._dpy, self.XK_Control_L))
+        self._v_kc = int(self._x11.XKeysymToKeycode(self._dpy, ord("v")))
+        self._pressed_keys: set[int] = set()
+        self._pressed_buttons: set[int] = set()
+        self._last_sent_xy: tuple[int, int] = (-1, -1)
+        self._last_motion_flush_ts: float = 0.0
+
+    def _bind_signatures(self) -> None:
+        x11 = self._x11
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
+        x11.XDefaultScreen.restype = ctypes.c_int
+        x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XRootWindow.restype = ctypes.c_ulong
+        x11.XDefaultVisual.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XDefaultVisual.restype = ctypes.c_void_p
+        x11.XDefaultDepth.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XDefaultDepth.restype = ctypes.c_int
+        x11.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XDisplayWidth.restype = ctypes.c_int
+        x11.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XDisplayHeight.restype = ctypes.c_int
+        x11.XQueryPointer.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        x11.XQueryPointer.restype = ctypes.c_int
+        x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+        x11.XkbKeycodeToKeysym.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ubyte,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        x11.XkbKeycodeToKeysym.restype = ctypes.c_ulong
+
+        xext = self._xext
+        xext.XShmCreateImage.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.POINTER(_XShmSegmentInfo),
+            ctypes.c_uint,
+            ctypes.c_uint,
+        ]
+        xext.XShmCreateImage.restype = ctypes.POINTER(_XImage)
+        xext.XShmAttach.argtypes = [ctypes.c_void_p, ctypes.POINTER(_XShmSegmentInfo)]
+        xext.XShmAttach.restype = ctypes.c_int
+        xext.XShmDetach.argtypes = [ctypes.c_void_p, ctypes.POINTER(_XShmSegmentInfo)]
+        xext.XShmGetImage.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(_XImage),
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        xext.XShmGetImage.restype = ctypes.c_int
+
+        xtst = self._xtst
+        xtst.XTestFakeMotionEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        xtst.XTestFakeButtonEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        xtst.XTestFakeKeyEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+
+        libc = self._libc
+        libc.shmget.argtypes = [ctypes.c_int, ctypes.c_size_t, ctypes.c_int]
+        libc.shmget.restype = ctypes.c_int
+        libc.shmat.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+        libc.shmat.restype = ctypes.c_void_p
+        libc.shmdt.argtypes = [ctypes.c_void_p]
+        libc.shmctl.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+
+    def _init_shm_surface(self, w: int, h: int) -> None:
+        ximg = self._xext.XShmCreateImage(
+            self._dpy,
+            self._visual,
+            self._depth,
+            self.ZPIXMAP,
+            None,
+            ctypes.byref(self._shminfo),
+            w,
+            h,
+        )
+        if not ximg:
+            raise RuntimeError("XShmCreateImage failed")
+        stride = int(ximg.contents.bytes_per_line)
+        size = stride * int(ximg.contents.height)
+        shmid = int(self._libc.shmget(self.IPC_PRIVATE, size, self.IPC_CREAT | 0o600))
+        if shmid < 0:
+            raise RuntimeError("shmget failed")
+        shmaddr = self._libc.shmat(shmid, None, 0)
+        if not shmaddr or shmaddr == ctypes.c_void_p(-1).value:
+            raise RuntimeError("shmat failed")
+
+        self._shminfo.shmid = shmid
+        self._shminfo.shmaddr = shmaddr
+        self._shminfo.readOnly = 0
+        ximg.contents.data = shmaddr
+        if not self._xext.XShmAttach(self._dpy, ctypes.byref(self._shminfo)):
+            raise RuntimeError("XShmAttach failed")
+        self._x11.XFlush(self._dpy)
+        # Mark segment for automatic kernel cleanup as soon as processes detach/exit
+        self._libc.shmctl(shmid, self.IPC_RMID, None)
+
+        buf_type = ctypes.c_char * size
+        self._raw_buf = buf_type.from_address(shmaddr)
+        self._ximg = ximg
+        self.surface = cairo.ImageSurface.create_for_data(
+            memoryview(self._raw_buf),
+            cairo.FORMAT_RGB24,
+            w,
+            h,
+            stride,
+        )
+
+    def grab_frame(self) -> bool:
+        """Grab full `2560x1600` desktop into shared memory (~1.3 ms, zero allocations)."""
+        if not self._dpy or not self._ximg or self.surface is None:
+            return False
+        ok = int(
+            self._xext.XShmGetImage(
+                self._dpy, self._root, self._ximg, 0, 0, self.ALL_PLANES
+            )
+        )
+        if not ok:
+            return False
+        self.surface.mark_dirty()
+        return True
+
+    def query_pointer(self) -> tuple[int, int] | None:
+        if not self._dpy:
+            return None
+        root_ret = ctypes.c_ulong()
+        child_ret = ctypes.c_ulong()
+        rx = ctypes.c_int()
+        ry = ctypes.c_int()
+        wx = ctypes.c_int()
+        wy = ctypes.c_int()
+        mask = ctypes.c_uint()
+        ok = self._x11.XQueryPointer(
+            self._dpy,
+            self._root,
+            ctypes.byref(root_ret),
+            ctypes.byref(child_ret),
+            ctypes.byref(rx),
+            ctypes.byref(ry),
+            ctypes.byref(wx),
+            ctypes.byref(wy),
+            ctypes.byref(mask),
+        )
+        if not ok:
+            return None
+        return int(rx.value), int(ry.value)
+
+    def move(self, x: int, y: int, *, force_flush: bool = False) -> None:
+        if not self._dpy:
+            return
+        pt = (int(x), int(y))
+        if pt == self._last_sent_xy and not force_flush:
+            return
+        now = time.monotonic()
+        if not force_flush and (now - self._last_motion_flush_ts) < 0.004:
+            # Coalesce 1000Hz gaming mouse bursts to 250Hz to avoid flooding X11 queue
+            return
+        self._last_sent_xy = pt
+        self._last_motion_flush_ts = now
+        self._xtst.XTestFakeMotionEvent(self._dpy, -1, pt[0], pt[1], 0)
+        self._x11.XFlush(self._dpy)
+
+    def button(self, btn: int, pressed: bool) -> None:
+        if not self._dpy:
+            return
+        b = int(btn)
+        self._xtst.XTestFakeButtonEvent(self._dpy, b, 1 if pressed else 0, 0)
+        self._x11.XFlush(self._dpy)
+        if pressed:
+            self._pressed_buttons.add(b)
+        else:
+            self._pressed_buttons.discard(b)
+
+    def wheel_click(self, btn: int) -> None:
+        if not self._dpy:
+            return
+        b = int(btn)
+        self._xtst.XTestFakeButtonEvent(self._dpy, b, 1, 0)
+        self._xtst.XTestFakeButtonEvent(self._dpy, b, 0, 0)
+        self._x11.XFlush(self._dpy)
+
+    def keyval_event(self, keyval: int, pressed: bool) -> bool:
+        if not self._dpy:
+            return False
+        kc = int(self._x11.XKeysymToKeycode(self._dpy, int(keyval)))
+        if kc == 0:
+            return False
+        self._xtst.XTestFakeKeyEvent(self._dpy, kc, 1 if pressed else 0, 0)
+        self._x11.XFlush(self._dpy)
+        if pressed:
+            self._pressed_keys.add(kc)
+        else:
+            self._pressed_keys.discard(kc)
+        return True
+
+    def tap_ascii_char(self, ch: str) -> bool:
+        if not self._dpy or len(ch) != 1:
+            return False
+        kv = int(Gdk.unicode_to_keyval(ord(ch)))
+        kc = int(self._x11.XKeysymToKeycode(self._dpy, kv))
+        if kc == 0:
+            return False
+        ks_unshifted = int(self._x11.XkbKeycodeToKeysym(self._dpy, kc, 0, 0))
+        ks_shifted = int(self._x11.XkbKeycodeToKeysym(self._dpy, kc, 0, 1))
+        need_shift = (kv != ks_unshifted and kv == ks_shifted) and (
+            self._shift_kc not in self._pressed_keys
+        )
+        if need_shift and self._shift_kc:
+            self._xtst.XTestFakeKeyEvent(self._dpy, self._shift_kc, 1, 0)
+        self._xtst.XTestFakeKeyEvent(self._dpy, kc, 1, 0)
+        self._xtst.XTestFakeKeyEvent(self._dpy, kc, 0, 0)
+        if need_shift and self._shift_kc:
+            self._xtst.XTestFakeKeyEvent(self._dpy, self._shift_kc, 0, 0)
+        self._x11.XFlush(self._dpy)
+        return True
+
+    def paste_utf8_text(self, text: str) -> None:
+        if not self._dpy or not text:
+            return
+        self.set_remote_clipboard(text)
+        if self._ctrl_kc and self._v_kc:
+            ctrl_already = self._ctrl_kc in self._pressed_keys
+            if not ctrl_already:
+                self._xtst.XTestFakeKeyEvent(self._dpy, self._ctrl_kc, 1, 0)
+            self._xtst.XTestFakeKeyEvent(self._dpy, self._v_kc, 1, 0)
+            self._xtst.XTestFakeKeyEvent(self._dpy, self._v_kc, 0, 0)
+            if not ctrl_already:
+                self._xtst.XTestFakeKeyEvent(self._dpy, self._ctrl_kc, 0, 0)
+            self._x11.XFlush(self._dpy)
+
+    def set_remote_clipboard(self, text: str) -> None:
+        env = dict(os.environ)
+        env["DISPLAY"] = self.display_name
+        try:
+            subprocess.run(
+                ["xclip", "-selection", "clipboard", "-i"],
+                input=text.encode("utf-8"),
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=0.5,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    def get_remote_clipboard(self) -> str | None:
+        env = dict(os.environ)
+        env["DISPLAY"] = self.display_name
+        try:
+            out = subprocess.check_output(
+                ["xclip", "-selection", "clipboard", "-o"],
+                env=env,
+                stderr=subprocess.DEVNULL,
+                timeout=0.5,
+            )
+            return out.decode("utf-8", errors="replace")
+        except Exception:
+            return None
+
+    def release_all(self) -> None:
+        if not self._dpy:
+            return
+        for b in list(self._pressed_buttons):
+            self._xtst.XTestFakeButtonEvent(self._dpy, b, 0, 0)
+        self._pressed_buttons.clear()
+        for kc in list(self._pressed_keys):
+            self._xtst.XTestFakeKeyEvent(self._dpy, kc, 0, 0)
+        self._pressed_keys.clear()
+        self._x11.XFlush(self._dpy)
+
+    def close(self) -> None:
+        if self._dpy:
+            self.release_all()
+            if self._shminfo.shmaddr:
+                try:
+                    self._xext.XShmDetach(self._dpy, ctypes.byref(self._shminfo))
+                except Exception:
+                    pass
+                self.surface = None
+                self._raw_buf = None
+                try:
+                    self._libc.shmdt(self._shminfo.shmaddr)
+                except Exception:
+                    pass
+                self._shminfo.shmaddr = None
+            self._x11.XCloseDisplay(self._dpy)
+            self._dpy = None
 
 
 def _is_agent_lock_held(agent_display: str) -> bool:
-    """Non-intrusively check whether an MCP tool currently holds the `:99` display flock."""
     safe_key = "".join(c if (c.isalnum() or c in "_.-") else "_" for c in agent_display.strip())
     xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     base = Path(xdg) / "hcu" if (xdg and os.path.isdir(xdg)) else Path(f"/tmp/hcu_uid{os.getuid()}")
@@ -59,90 +450,382 @@ def _is_agent_lock_held(agent_display: str) -> bool:
                 pass
 
 
-def _is_takeover_viewer_open(agent_display: str) -> bool:
-    """Return True when the interactive TigerVNC takeover window is open (yields X11 grab bandwidth)."""
-    d_num = agent_display.strip().lstrip(":").split(".", 1)[0]
-    if not d_num.isdigit():
-        return False
-    port = 5900 + int(d_num)
-    proc = subprocess.run(
-        ["pgrep", "-u", str(os.getuid()), "-f", "--", f"xtigervncviewer.*127.0.0.1::{port}"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
+_DIRECT_PASSTHROUGH_KEYVALS = {
+    Gdk.KEY_BackSpace,
+    Gdk.KEY_Tab,
+    Gdk.KEY_ISO_Left_Tab,
+    Gdk.KEY_Return,
+    Gdk.KEY_KP_Enter,
+    Gdk.KEY_Escape,
+    Gdk.KEY_Delete,
+    Gdk.KEY_Insert,
+    Gdk.KEY_Home,
+    Gdk.KEY_End,
+    Gdk.KEY_Page_Up,
+    Gdk.KEY_Page_Down,
+    Gdk.KEY_Left,
+    Gdk.KEY_Up,
+    Gdk.KEY_Right,
+    Gdk.KEY_Down,
+    Gdk.KEY_Shift_L,
+    Gdk.KEY_Shift_R,
+    Gdk.KEY_Control_L,
+    Gdk.KEY_Control_R,
+    Gdk.KEY_Alt_L,
+    Gdk.KEY_Alt_R,
+    Gdk.KEY_Meta_L,
+    Gdk.KEY_Meta_R,
+    Gdk.KEY_Super_L,
+    Gdk.KEY_Super_R,
+    Gdk.KEY_Caps_Lock,
+    Gdk.KEY_F1,
+    Gdk.KEY_F2,
+    Gdk.KEY_F3,
+    Gdk.KEY_F4,
+    Gdk.KEY_F5,
+    Gdk.KEY_F6,
+    Gdk.KEY_F7,
+    Gdk.KEY_F8,
+    Gdk.KEY_F9,
+    Gdk.KEY_F10,
+    Gdk.KEY_F11,
+    Gdk.KEY_F12,
+}
+
+
+_MONITOR_CSS = b"""
+headerbar.hcu-hbar {
+    background-image: linear-gradient(to bottom, #1a1f2b, #131720);
+    background-color: #151923;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+    box-shadow: none;
+    min-height: 38px;
+    padding: 0 8px;
+}
+
+headerbar.hcu-hbar label {
+    color: #e6edf7;
+}
+
+.hcu-title {
+    color: #f0f5fc;
+    font-weight: 700;
+    font-size: 12.5px;
+    letter-spacing: 0.2px;
+}
+
+.hcu-badge {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 999px;
+    padding: 2px 10px 2px 8px;
+}
+
+.hcu-badge-busy {
+    background-color: rgba(16, 185, 129, 0.15);
+    border-color: rgba(52, 211, 153, 0.36);
+}
+
+.hcu-badge-takeover {
+    background-color: rgba(16, 185, 129, 0.22);
+    border-color: rgba(52, 211, 153, 0.50);
+}
+
+.hcu-badge-text {
+    color: #9fb0c7;
+    font-size: 11.5px;
+    font-weight: 500;
+}
+
+.hcu-badge-busy .hcu-badge-text,
+.hcu-badge-takeover .hcu-badge-text {
+    color: #6ee7b7;
+    font-weight: 600;
+}
+
+.hcu-dot {
+    min-width: 7px;
+    min-height: 7px;
+    border-radius: 999px;
+    background-color: #60a5fa;
+}
+
+.hcu-badge-busy .hcu-dot,
+.hcu-badge-takeover .hcu-dot {
+    background-color: #34d399;
+}
+
+button.hcu-pill {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 999px;
+    box-shadow: none;
+    color: #d5dfee;
+    min-height: 26px;
+    padding: 0 11px;
+    margin: 5px 2px;
+    font-size: 12px;
+    font-weight: 600;
+    transition: all 140ms ease;
+}
+
+button.hcu-pill label,
+button.hcu-pill image {
+    color: inherit;
+}
+
+button.hcu-pill:hover {
+    background-color: rgba(255, 255, 255, 0.13);
+    border-color: rgba(255, 255, 255, 0.24);
+    color: #ffffff;
+}
+
+button.hcu-pill:active {
+    background-color: rgba(255, 255, 255, 0.18);
+}
+
+button.hcu-pin:checked {
+    background-image: none;
+    background-color: rgba(59, 130, 246, 0.22);
+    border-color: rgba(96, 165, 250, 0.52);
+    color: #93c5fd;
+}
+
+button.hcu-pin:checked:hover {
+    background-color: rgba(59, 130, 246, 0.30);
+    color: #bfdbfe;
+}
+
+button.hcu-takeover {
+    background-image: linear-gradient(to bottom, #2f72f0, #2159c9);
+    border: 1px solid rgba(128, 179, 255, 0.40);
+    color: #ffffff;
+    padding: 0 13px;
+}
+
+button.hcu-takeover:hover {
+    background-image: linear-gradient(to bottom, #3e7ff7, #2a65db);
+    border-color: rgba(160, 200, 255, 0.62);
+    color: #ffffff;
+}
+
+button.hcu-takeover:checked {
+    background-image: linear-gradient(to bottom, #159e68, #0f7e52);
+    border-color: rgba(110, 231, 183, 0.55);
+    color: #ffffff;
+}
+
+button.hcu-takeover:checked:hover {
+    background-image: linear-gradient(to bottom, #19b377, #128f5d);
+    color: #ffffff;
+}
+
+headerbar.hcu-hbar button.titlebutton {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    box-shadow: none;
+    color: #9aa7bc;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0;
+    margin: 0 1px;
+}
+
+headerbar.hcu-hbar button.titlebutton:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
+}
+
+headerbar.hcu-hbar button.titlebutton.close:hover {
+    background-color: #e04848;
+    color: #ffffff;
+}
+"""
+
+
+def _install_monitor_css() -> None:
+    gtk_settings = Gtk.Settings.get_default()
+    if gtk_settings is not None:
+        gtk_settings.set_property("gtk-application-prefer-dark-theme", True)
+    screen = Gdk.Screen.get_default()
+    if screen is None:
+        return
+    provider = Gtk.CssProvider()
+    provider.load_from_data(_MONITOR_CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
     )
-    return proc.returncode == 0
+
+
+def _make_pill_content(icon_name: str, text: str) -> tuple[Gtk.Box, Gtk.Image, Gtk.Label]:
+    box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+    box.set_valign(Gtk.Align.CENTER)
+    img = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU)
+    img.set_pixel_size(13)
+    lbl = Gtk.Label(label=text)
+    box.pack_start(img, False, False, 0)
+    box.pack_start(lbl, False, False, 0)
+    return box, img, lbl
 
 
 class AgentPiPMonitor(Gtk.Window):
     def __init__(
         self,
         agent_display: str,
-        script_path: Path,
         width: int = 800,
         height: int = 500,
         keep_above: bool = True,
+        initial_takeover: bool = False,
     ) -> None:
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
         self.agent_display_name = agent_display
-        self.script_path = script_path
         self._keep_above = keep_above
+        self._takeover_active = False
+        self._is_fullscreen = False
         self._is_minimized = False
+        self._fs_enter_ts: float = 0.0
+        self._fs_hud_visible: bool = False
+        self._fs_hud_Takeover_rect: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self._fs_hud_Exit_rect: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self._last_esc_ts: float = 0.0
 
-        # Connect read-only to background agent X11 display (:99)
-        self._remote_dpy = Gdk.Display.open(agent_display)
-        if self._remote_dpy is None:
-            raise RuntimeError(f"Cannot connect to background DISPLAY={agent_display}")
-        self._remote_root = self._remote_dpy.get_default_screen().get_root_window()
-        self._remote_seat = self._remote_dpy.get_default_seat()
-        self._remote_w = self._remote_root.get_width()
-        self._remote_h = self._remote_root.get_height()
+        self._engine = X11ShmAndXTestEngine(agent_display)
+        self._remote_w = self._engine.width
+        self._remote_h = self._engine.height
 
-        self._pixbuf: GdkPixbuf.Pixbuf | None = None
+        self._view_rect: tuple[int, int, int, int, float] = (0, 0, width, height, 1.0)
+        self._scaled_buf: cairo.ImageSurface | None = None
+        self._scaled_buf_size: tuple[int, int] = (0, 0)
         self._cursor_xy: tuple[int, int] = (self._remote_w // 2, self._remote_h // 2)
         self._trail: deque[tuple[int, int, float]] = deque(maxlen=18)
-        self._last_motion_ts: float = time.monotonic()
-        self._last_viewer_check_ts: float = 0.0
-        self._takeover_open: bool = False
+        self._last_motion_ts: float = 0.0
+        self._last_user_input_ts: float = 0.0
+        self._last_scroll_ts: float = 0.0
+        self._last_subtitle_text: str = ""
+        self._status_mode: str = "idle"
         self._agent_busy: bool = False
         self._timer_id: int | None = None
         self._current_interval_ms: int = 0
+        self._scroll_acc_y: float = 0.0
+        self._scroll_acc_x: float = 0.0
 
-        # CRITICAL: Do NOT steal keyboard focus from the user's active IDE/browser on map!
-        self.set_focus_on_map(False)
+        self.set_focus_on_map(initial_takeover)
         self.set_default_size(width, height)
         self.set_keep_above(self._keep_above)
+        _install_monitor_css()
 
-        # HeaderBar with live status & quick actions
         hbar = Gtk.HeaderBar()
+        hbar.get_style_context().add_class("hcu-hbar")
         hbar.set_show_close_button(True)
-        hbar.set_title(f"Agent 后台实时画面 ({agent_display})")
-        hbar.set_subtitle("只读防误触观察中")
+        hbar.set_decoration_layout(":minimize,maximize,close")
+        hbar.set_custom_title(Gtk.Box())  # Keep center clear for effortless window dragging
         self._hbar = hbar
         self.set_titlebar(hbar)
 
-        pin_btn = Gtk.ToggleButton(label="📌 置顶")
-        pin_btn.set_active(self._keep_above)
-        pin_btn.set_tooltip_text("保持画中画小窗悬浮在最前（不抢打字焦点）")
-        pin_btn.connect("toggled", self._on_toggle_pin)
-        hbar.pack_start(pin_btn)
+        # Left: Title + glowing status badge (never collides with right action pills)
+        title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title_row.set_valign(Gtk.Align.CENTER)
+        title_row.set_margin_start(4)
+        title_lbl = Gtk.Label(label=f"Agent 后台 ({agent_display})")
+        title_lbl.get_style_context().add_class("hcu-title")
 
-        takeover_btn = Gtk.Button(label="🖱️ 接管操作")
-        takeover_btn.set_tooltip_text("打开完整可交互窗口（用于手动扫码登录或处理验证码）")
-        takeover_btn.connect("clicked", self._on_takeover_clicked)
-        hbar.pack_end(takeover_btn)
+        self._badge_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._badge_box.set_valign(Gtk.Align.CENTER)
+        self._badge_box.get_style_context().add_class("hcu-badge")
+        self._dot_area = Gtk.DrawingArea()
+        self._dot_area.set_size_request(10, 10)
+        self._dot_area.set_valign(Gtk.Align.CENTER)
+        self._dot_area.connect("draw", self._on_draw_status_dot)
+        self._status_lbl = Gtk.Label(label="待命 · 只读")
+        self._status_lbl.get_style_context().add_class("hcu-badge-text")
+        self._badge_box.pack_start(self._dot_area, False, False, 0)
+        self._badge_box.pack_start(self._status_lbl, False, False, 0)
+
+        title_row.pack_start(title_lbl, False, False, 0)
+        title_row.pack_start(self._badge_box, False, False, 0)
+        hbar.pack_start(title_row)
+
+        # Right action group (pack_end runs right-to-left before window controls):
+        # Visual order left->right: [置顶]  [1:1 全屏]  [接管操作]   - □ ×
+        self._takeover_btn = Gtk.ToggleButton()
+        tk_box, self._takeover_icon, self._takeover_lbl = _make_pill_content(
+            "input-mouse-symbolic", "接管操作"
+        )
+        self._takeover_btn.add(tk_box)
+        self._takeover_btn.get_style_context().add_class("hcu-pill")
+        self._takeover_btn.get_style_context().add_class("hcu-takeover")
+        self._takeover_btn.set_margin_end(6)
+        self._takeover_btn.set_tooltip_text("直接在此窗口内用鼠标、键盘和中文输入法实时操作后台桌面")
+        self._takeover_btn.connect("toggled", self._on_toggle_takeover)
+        hbar.pack_end(self._takeover_btn)
+
+        fs_btn = Gtk.Button()
+        fs_box, _, _ = _make_pill_content("view-fullscreen-symbolic", "1:1 全屏")
+        fs_btn.add(fs_box)
+        fs_btn.get_style_context().add_class("hcu-pill")
+        fs_btn.set_tooltip_text("进入 2560x1600 原生 1:1 全屏（鼠标移到屏幕顶部中间、双击 Esc 或按 F11 均可退出）")
+        fs_btn.connect("clicked", self._on_toggle_fullscreen)
+        hbar.pack_end(fs_btn)
+
+        pin_btn = Gtk.ToggleButton()
+        pin_box, _, _ = _make_pill_content("view-pin-symbolic", "置顶")
+        pin_btn.add(pin_box)
+        pin_btn.get_style_context().add_class("hcu-pill")
+        pin_btn.get_style_context().add_class("hcu-pin")
+        pin_btn.set_active(self._keep_above)
+        pin_btn.set_tooltip_text("保持小窗悬浮在最前")
+        pin_btn.connect("toggled", self._on_toggle_pin)
+        hbar.pack_end(pin_btn)
 
         self._canvas = Gtk.DrawingArea()
         self._canvas.set_size_request(360, 225)
+        self._canvas.add_events(
+            Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.SCROLL_MASK
+            | Gdk.EventMask.SMOOTH_SCROLL_MASK
+            | Gdk.EventMask.KEY_PRESS_MASK
+            | Gdk.EventMask.KEY_RELEASE_MASK
+            | Gdk.EventMask.FOCUS_CHANGE_MASK
+        )
         self._canvas.connect("draw", self._on_draw)
+        self._canvas.connect("motion-notify-event", self._on_motion)
+        self._canvas.connect("button-press-event", self._on_button_press)
+        self._canvas.connect("button-release-event", self._on_button_release)
+        self._canvas.connect("scroll-event", self._on_scroll)
+        self._canvas.connect("focus-out-event", self._on_focus_out)
+        # Attach keyboard handlers to the top-level Window so F11 / Esc ALWAYS work even when canvas isn't focused!
+        self.connect("key-press-event", self._on_key_press)
+        self.connect("key-release-event", self._on_key_release)
         self.add(self._canvas)
+
+        self._im = Gtk.IMMulticontext()
+        self._im_preedit_active = False
+        self._im.connect("commit", self._on_im_commit)
+        self._im.connect("preedit-changed", self._on_im_preedit_changed)
+        self._canvas.connect("realize", self._on_canvas_realize)
 
         self.connect("destroy", self._on_destroy)
         self.connect("window-state-event", self._on_window_state)
 
+        pt0 = self._engine.query_pointer()
+        if pt0 is not None:
+            self._cursor_xy = pt0
         self._place_bottom_right(width, height)
-        self._capture_tick()
+        self._engine.grab_frame()
         self._schedule_timer(33)
+
+        if initial_takeover:
+            GLib.idle_add(lambda: self._takeover_btn.set_active(True) or False)
+
+    def _on_canvas_realize(self, widget: Gtk.Widget) -> None:
+        gdk_win = widget.get_window()
+        if gdk_win is not None:
+            self._im.set_client_window(gdk_win)
 
     def _place_bottom_right(self, win_w: int, win_h: int) -> None:
         try:
@@ -157,83 +840,361 @@ class AgentPiPMonitor(Gtk.Window):
         except Exception:
             pass
 
+    def _canvas_to_remote_xy(self, ex: float, ey: float) -> tuple[int, int] | None:
+        off_x, off_y, draw_w, draw_h, scale = self._view_rect
+        if scale <= 0 or draw_w <= 0 or draw_h <= 0:
+            return None
+        rx = int(round((ex - off_x) / scale))
+        ry = int(round((ey - off_y) / scale))
+        rx = max(3, min(self._remote_w - 3, rx))
+        ry = max(3, min(self._remote_h - 3, ry))
+        return rx, ry
+
     def _schedule_timer(self, interval_ms: int) -> None:
         if self._current_interval_ms == interval_ms and self._timer_id is not None:
             return
         if self._timer_id is not None:
             GLib.source_remove(self._timer_id)
         self._current_interval_ms = interval_ms
-        self._timer_id = GLib.timeout_add(interval_ms, self._on_timer)
+        # CRITICAL: GLib.PRIORITY_LOW ensures input events & GTK redraws ALWAYS run first!
+        self._timer_id = GLib.timeout_add(
+            interval_ms, self._on_timer, priority=GLib.PRIORITY_LOW
+        )
 
     def _on_toggle_pin(self, btn: Gtk.ToggleButton) -> None:
         self._keep_above = bool(btn.get_active())
-        self.set_keep_above(self._keep_above)
+        if not self._is_fullscreen:
+            self.set_keep_above(self._keep_above)
 
-    def _on_takeover_clicked(self, _btn: Gtk.Button) -> None:
-        if self.script_path.is_file():
-            subprocess.Popen(
-                ["bash", str(self.script_path), "takeover", "--display", self.agent_display_name],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
+    def _on_toggle_fullscreen(self, *_args: object) -> None:
+        if self._is_fullscreen:
+            self.unfullscreen()
+        else:
+            self._fs_enter_ts = time.monotonic()
+            self._fs_hud_visible = True
+            self.set_keep_above(False)
+            self.fullscreen()
+
+    def _on_toggle_takeover(self, btn: Gtk.ToggleButton) -> None:
+        active = bool(btn.get_active())
+        self._takeover_active = active
+        if active:
+            self._takeover_lbl.set_text("接管中 · 退出")
+            self._trail.clear()
+            self._last_user_input_ts = time.monotonic()
+            self._canvas.set_can_focus(True)
+            self.present()
+            self._canvas.grab_focus()
+            self._im.focus_in()
+            self._schedule_timer(8)  # 120 FPS burst during active user input!
+        else:
+            self._takeover_lbl.set_text("接管操作")
+            self._engine.release_all()
+            self._im.focus_out()
+            self._im.reset()
+            self._im_preedit_active = False
+            self._canvas.set_can_focus(False)
+            self._schedule_timer(33)
+        self._update_subtitle()
+        self._canvas.queue_draw()
+
+    @staticmethod
+    def _point_in_rect(px: float, py: float, rect: tuple[float, float, float, float]) -> bool:
+        rx, ry, rw, rh = rect
+        return rw > 0 and rh > 0 and (rx <= px <= rx + rw) and (ry <= py <= ry + rh)
+
+    def _update_fs_hud_hover(self, ex: float, ey: float) -> bool:
+        if not self._is_fullscreen:
+            self._fs_hud_visible = False
+            return False
+        cw = max(1, self._canvas.get_allocated_width())
+        near_top_center = abs(ex - cw * 0.5) <= 260.0
+        was_visible = self._fs_hud_visible
+        if ey <= 6.0 and near_top_center:
+            self._fs_hud_visible = True
+        elif was_visible and ey <= 58.0 and near_top_center:
+            self._fs_hud_visible = True
+        elif (time.monotonic() - self._fs_enter_ts) < 2.8:
+            self._fs_hud_visible = True
+        else:
+            self._fs_hud_visible = False
+        if self._fs_hud_visible != was_visible:
+            self._canvas.queue_draw()
+        return self._fs_hud_visible
+
+    def _on_motion(self, _widget: Gtk.Widget, event: Gdk.EventMotion) -> bool:
+        hud_active = self._update_fs_hud_hover(event.x, event.y)
+        if not self._takeover_active:
+            return False
+        if hud_active and (
+            self._point_in_rect(event.x, event.y, self._fs_hud_Exit_rect)
+            or self._point_in_rect(event.x, event.y, self._fs_hud_Takeover_rect)
+        ):
+            return True
+        self._last_user_input_ts = time.monotonic()
+        self._schedule_timer(8)
+        pt = self._canvas_to_remote_xy(event.x, event.y)
+        if pt is not None:
+            self._engine.move(pt[0], pt[1])
+            self._cursor_xy = pt
+        return True
+
+    def _on_button_press(self, _widget: Gtk.Widget, event: Gdk.EventButton) -> bool:
+        if self._is_fullscreen and event.type == Gdk.EventType.BUTTON_PRESS:
+            self._update_fs_hud_hover(event.x, event.y)
+            if self._fs_hud_visible:
+                if self._point_in_rect(event.x, event.y, self._fs_hud_Exit_rect):
+                    self.unfullscreen()
+                    return True
+                if self._point_in_rect(event.x, event.y, self._fs_hud_Takeover_rect):
+                    self._takeover_btn.set_active(not self._takeover_active)
+                    return True
+        if not self._takeover_active:
+            return False
+        if event.type != Gdk.EventType.BUTTON_PRESS:
+            return True
+        self._last_user_input_ts = time.monotonic()
+        self._schedule_timer(8)
+        self._canvas.grab_focus()
+        pt = self._canvas_to_remote_xy(event.x, event.y)
+        if pt is not None:
+            self._engine.move(pt[0], pt[1], force_flush=True)
+            self._cursor_xy = pt
+        if event.button in (1, 2, 3):
+            self._engine.button(event.button, True)
+        return True
+
+    def _on_button_release(self, _widget: Gtk.Widget, event: Gdk.EventButton) -> bool:
+        if not self._takeover_active:
+            return False
+        pt = self._canvas_to_remote_xy(event.x, event.y)
+        if pt is not None:
+            self._engine.move(pt[0], pt[1], force_flush=True)
+            self._cursor_xy = pt
+        if event.button in (1, 2, 3):
+            self._engine.button(event.button, False)
+        return True
+
+    def _on_scroll(self, _widget: Gtk.Widget, event: Gdk.EventScroll) -> bool:
+        if not self._takeover_active:
+            return False
+        now = time.monotonic()
+        self._last_user_input_ts = now
+        self._last_scroll_ts = now
+        self._schedule_timer(8)
+        pt = self._canvas_to_remote_xy(event.x, event.y)
+        if pt is not None:
+            self._engine.move(pt[0], pt[1])
+        d = event.direction
+        if d == Gdk.ScrollDirection.UP:
+            self._engine.wheel_click(4)
+        elif d == Gdk.ScrollDirection.DOWN:
+            self._engine.wheel_click(5)
+        elif d == Gdk.ScrollDirection.LEFT:
+            self._engine.wheel_click(6)
+        elif d == Gdk.ScrollDirection.RIGHT:
+            self._engine.wheel_click(7)
+        elif d == Gdk.ScrollDirection.SMOOTH:
+            ok_d, dx, dy = event.get_scroll_deltas()
+            if ok_d:
+                self._scroll_acc_y += dy
+                self._scroll_acc_x += dx
+                while self._scroll_acc_y >= 0.85:
+                    self._engine.wheel_click(5)
+                    self._scroll_acc_y -= 0.85
+                while self._scroll_acc_y <= -0.85:
+                    self._engine.wheel_click(4)
+                    self._scroll_acc_y += 0.85
+                while self._scroll_acc_x >= 0.85:
+                    self._engine.wheel_click(7)
+                    self._scroll_acc_x -= 0.85
+                while self._scroll_acc_x <= -0.85:
+                    self._engine.wheel_click(6)
+                    self._scroll_acc_x += 0.85
+        return True
+
+    def _sync_host_clipboard_to_remote(self) -> None:
+        host_dpy = Gdk.Display.get_default()
+        if host_dpy is None:
+            return
+        cb = Gtk.Clipboard.get_for_display(host_dpy, Gdk.SELECTION_CLIPBOARD)
+        txt = cb.wait_for_text()
+        if txt:
+            self._engine.set_remote_clipboard(txt)
+
+    def _pull_remote_clipboard_to_host(self) -> bool:
+        txt = self._engine.get_remote_clipboard()
+        if txt is not None:
+            host_dpy = Gdk.Display.get_default()
+            if host_dpy is not None:
+                cb = Gtk.Clipboard.get_for_display(host_dpy, Gdk.SELECTION_CLIPBOARD)
+                cb.set_text(txt, -1)
+        return False
+
+    def _on_im_preedit_changed(self, im: Gtk.IMContext) -> None:
+        preedit_str, _, _ = im.get_preedit_string()
+        self._im_preedit_active = bool(preedit_str)
+
+    def _on_im_commit(self, _im: Gtk.IMContext, text: str) -> None:
+        if not self._takeover_active or not text:
+            return
+        if len(text) == 1 and text.isascii() and text.isprintable():
+            self._engine.tap_ascii_char(text)
+        else:
+            self._engine.paste_utf8_text(text)
+
+    def _on_key_press(self, _widget: Gtk.Widget, event: Gdk.EventKey) -> bool:
+        kv = int(event.keyval)
+        now = time.monotonic()
+        # 1. F11 ALWAYS toggles fullscreen regardless of focus or takeover state
+        if kv == Gdk.KEY_F11:
+            self._on_toggle_fullscreen()
+            return True
+        # 2. Esc exits fullscreen immediately in view-only mode, or on double-Esc (<0.45s) in takeover mode
+        if kv == Gdk.KEY_Escape and self._is_fullscreen:
+            if not self._takeover_active:
+                self.unfullscreen()
+                return True
+            if (now - self._last_esc_ts) <= 0.45:
+                self._last_esc_ts = 0.0
+                self.unfullscreen()
+                return True
+            self._last_esc_ts = now
+        if not self._takeover_active:
+            return False
+        self._last_user_input_ts = now
+        self._schedule_timer(8)
+
+        kv = int(event.keyval)
+        ctrl_held = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        alt_or_super = bool(
+            event.state & (Gdk.ModifierType.MOD1_MASK | Gdk.ModifierType.SUPER_MASK)
+        )
+
+        if ctrl_held or alt_or_super:
+            if not self._im_preedit_active:
+                self._im.reset()
+                if ctrl_held and kv in (Gdk.KEY_v, Gdk.KEY_V):
+                    self._sync_host_clipboard_to_remote()
+                self._engine.keyval_event(kv, True)
+                if ctrl_held and kv in (Gdk.KEY_c, Gdk.KEY_C, Gdk.KEY_x, Gdk.KEY_X):
+                    GLib.timeout_add(75, self._pull_remote_clipboard_to_host)
+                return True
+
+        if not self._im_preedit_active and kv in _DIRECT_PASSTHROUGH_KEYVALS:
+            self._engine.keyval_event(kv, True)
+            return True
+
+        if self._im.filter_keypress(event):
+            return True
+
+        self._engine.keyval_event(kv, True)
+        return True
+
+    def _on_key_release(self, _widget: Gtk.Widget, event: Gdk.EventKey) -> bool:
+        if not self._takeover_active:
+            return False
+        kv = int(event.keyval)
+        self._engine.keyval_event(kv, False)
+        self._im.filter_keypress(event)
+        return True
+
+    def _on_focus_out(self, _widget: Gtk.Widget, _event: Gdk.EventFocus) -> bool:
+        self._engine.release_all()
+        if self._takeover_active:
+            self._im.focus_out()
+        return False
 
     def _on_window_state(self, _widget: Gtk.Widget, event: Gdk.EventWindowState) -> bool:
         self._is_minimized = bool(event.new_window_state & Gdk.WindowState.ICONIFIED)
+        was_fs = self._is_fullscreen
+        self._is_fullscreen = bool(event.new_window_state & Gdk.WindowState.FULLSCREEN)
+        if self._is_fullscreen and not was_fs:
+            self._fs_enter_ts = time.monotonic()
+            self._fs_hud_visible = True
+            # Never force keep-above while fullscreen so Alt+Tab / Super works normally!
+            self.set_keep_above(False)
+        elif not self._is_fullscreen and was_fs:
+            self._fs_hud_visible = False
+            self.set_keep_above(self._keep_above)
         return False
+
+    def _on_draw_status_dot(self, widget: Gtk.Widget, cr: cairo.Context) -> bool:
+        alloc = widget.get_allocation()
+        cx = alloc.width * 0.5
+        cy = alloc.height * 0.5
+        if self._status_mode in ("busy", "takeover"):
+            r, g, b = (0.20, 0.83, 0.60)
+        else:
+            r, g, b = (0.38, 0.65, 0.98)
+        cr.set_source_rgba(r, g, b, 0.28)
+        cr.arc(cx, cy, 4.8, 0.0, 2.0 * math.pi)
+        cr.fill()
+        cr.set_source_rgba(r, g, b, 0.98)
+        cr.arc(cx, cy, 2.8, 0.0, 2.0 * math.pi)
+        cr.fill()
+        return False
+
+    def _update_subtitle(self) -> None:
+        badge_ctx = self._badge_box.get_style_context()
+        if self._takeover_active:
+            sub = "120FPS 极速接管中"
+            mode = "takeover"
+        else:
+            cx, cy = self._cursor_xy
+            if self._agent_busy or (
+                self._last_motion_ts > 0.0 and (time.monotonic() - self._last_motion_ts) < 3.0
+            ):
+                sub = f"AI 操作中 ({cx}, {cy})"
+                mode = "busy"
+            else:
+                sub = "待命 · 只读"
+                mode = "idle"
+        if sub != self._last_subtitle_text or mode != self._status_mode:
+            self._last_subtitle_text = sub
+            self._status_mode = mode
+            self._status_lbl.set_text(sub)
+            badge_ctx.remove_class("hcu-badge-busy")
+            badge_ctx.remove_class("hcu-badge-takeover")
+            if mode == "busy":
+                badge_ctx.add_class("hcu-badge-busy")
+            elif mode == "takeover":
+                badge_ctx.add_class("hcu-badge-takeover")
+            self._dot_area.queue_draw()
 
     def _capture_tick(self) -> bool:
         if self._is_minimized:
             return True
 
-        now_mono = time.monotonic()
-        if (now_mono - self._last_viewer_check_ts) >= 1.2:
-            self._last_viewer_check_ts = now_mono
-            self._takeover_open = _is_takeover_viewer_open(self.agent_display_name)
-
-        if self._takeover_open:
-            # Yield X11 root-window capture bandwidth while user interacts inside TigerVNC takeover
-            self._hbar.set_subtitle("🖱️ 正在交互接管中 (小窗自动让路零抢帧)")
-            self._schedule_timer(600)
-            return True
-
-        try:
-            self._remote_w = self._remote_root.get_width()
-            self._remote_h = self._remote_root.get_height()
-            pb = Gdk.pixbuf_get_from_window(
-                self._remote_root, 0, 0, self._remote_w, self._remote_h
-            )
-            if pb is None:
-                return True
-            self._pixbuf = pb
-
-            if self._remote_seat is not None:
-                ptr = self._remote_seat.get_pointer()
-                if ptr is not None:
-                    _, cx, cy = ptr.get_position()
-                    now = time.monotonic()
-                    if (cx, cy) != self._cursor_xy:
-                        self._cursor_xy = (int(cx), int(cy))
-                        self._last_motion_ts = now
-                        self._trail.append((int(cx), int(cy), now))
-                    else:
-                        # Prune stale trail points older than 1.1s
-                        while self._trail and (now - self._trail[0][2]) > 1.1:
-                            self._trail.popleft()
-        except Exception:
-            # Background X11 server stopped
+        if not self._engine.grab_frame():
             Gtk.main_quit()
             return False
 
-        self._agent_busy = _is_agent_lock_held(self.agent_display_name)
-        cx, cy = self._cursor_xy
-        if self._agent_busy or (time.monotonic() - self._last_motion_ts) < 3.0:
-            self._hbar.set_subtitle(f"🟢 Agent 正在操作  |  虚拟光标 ({cx}, {cy})  |  只读防误触")
-            self._schedule_timer(33)   # ~30 FPS smooth motion while active
+        if self._takeover_active:
+            # Burst 120 FPS (8ms) while user moves/scrolls/types; relax to 30 FPS (33ms) when reading still
+            if (time.monotonic() - self._last_user_input_ts) < 1.5:
+                self._schedule_timer(8)
+            else:
+                self._schedule_timer(33)
         else:
-            self._hbar.set_subtitle(f"⚪ 后台待命中  |  虚拟光标 ({cx}, {cy})  |  只读防误触")
-            self._schedule_timer(90)   # ~11 FPS responsive watching while idle
+            pt = self._engine.query_pointer()
+            if pt is not None:
+                now = time.monotonic()
+                if pt != self._cursor_xy:
+                    self._cursor_xy = pt
+                    self._last_motion_ts = now
+                    self._trail.append((pt[0], pt[1], now))
+                else:
+                    while self._trail and (now - self._trail[0][2]) > 1.1:
+                        self._trail.popleft()
 
+            self._agent_busy = _is_agent_lock_held(self.agent_display_name)
+            if self._agent_busy or (time.monotonic() - self._last_motion_ts) < 3.0:
+                self._schedule_timer(33)
+            else:
+                self._schedule_timer(90)
+
+        self._update_subtitle()
         self._canvas.queue_draw()
         return True
 
@@ -244,11 +1205,11 @@ class AgentPiPMonitor(Gtk.Window):
         alloc = widget.get_allocation()
         cw, ch = max(1, alloc.width), max(1, alloc.height)
 
-        # Dark slate letterbox background
         cr.set_source_rgb(0.09, 0.11, 0.14)
         cr.paint()
 
-        if self._pixbuf is None or self._remote_w <= 0 or self._remote_h <= 0:
+        surf = self._engine.surface
+        if surf is None or self._remote_w <= 0 or self._remote_h <= 0:
             return False
 
         scale = min(cw / self._remote_w, ch / self._remote_h)
@@ -256,14 +1217,45 @@ class AgentPiPMonitor(Gtk.Window):
         draw_h = max(1, int(round(self._remote_h * scale)))
         off_x = (cw - draw_w) // 2
         off_y = (ch - draw_h) // 2
+        self._view_rect = (off_x, off_y, draw_w, draw_h, scale)
 
-        scaled_pb = self._pixbuf.scale_simple(draw_w, draw_h, GdkPixbuf.InterpType.BILINEAR)
-        if scaled_pb is not None:
-            Gdk.cairo_set_source_pixbuf(cr, scaled_pb, off_x, off_y)
+        # Optimal zero-bottleneck paint:
+        # - For PiP / medium sizes (scale < 0.85): pre-scale in RAM (~2ms, crisp BILINEAR) and blit 1:1
+        #   so we only upload 1.6MB instead of 16.4MB to host :1 Xorg!
+        # - For large / maximized sizes (scale >= 0.85): direct XRender paint (~5.5ms)!
+        if scale < 0.85:
+            if self._scaled_buf is None or self._scaled_buf_size != (draw_w, draw_h):
+                self._scaled_buf = cairo.ImageSurface(cairo.FORMAT_RGB24, draw_w, draw_h)
+                self._scaled_buf_size = (draw_w, draw_h)
+            cr_s = cairo.Context(self._scaled_buf)
+            cr_s.scale(scale, scale)
+            cr_s.set_source_surface(surf, 0.0, 0.0)
+            cr_s.get_source().set_filter(cairo.FILTER_BILINEAR)
+            cr_s.paint()
+            cr.set_source_surface(self._scaled_buf, off_x, off_y)
             cr.paint()
+        else:
+            cr.save()
+            cr.translate(off_x, off_y)
+            cr.scale(scale, scale)
+            cr.set_source_surface(surf, 0.0, 0.0)
+            # Use NEAREST only at true 1.000x (1:1 fullscreen) for razor-sharp native pixels;
+            # use smooth BILINEAR at any non-1:1 window scale (e.g. 0.946x maximized) to prevent jagged text!
+            cr.get_source().set_filter(
+                cairo.FILTER_NEAREST if abs(scale - 1.0) < 0.004 else cairo.FILTER_BILINEAR
+            )
+            cr.paint()
+            cr.restore()
+
+        if self._takeover_active:
+            cr.set_source_rgba(0.16, 0.85, 0.55, 0.85)
+            cr.set_line_width(2.5)
+            cr.rectangle(off_x + 1.25, off_y + 1.25, max(1, draw_w - 2.5), max(1, draw_h - 2.5))
+            cr.stroke()
+            self._draw_fullscreen_hud(cr, cw)
+            return False
 
         now = time.monotonic()
-        # Draw smooth fading HumanMoveMouse trajectory trail
         valid_pts = [(px, py, ts) for (px, py, ts) in self._trail if (now - ts) <= 1.1]
         if len(valid_pts) >= 2:
             cr.set_line_cap(cairo.LINE_CAP_ROUND)
@@ -279,7 +1271,6 @@ class AgentPiPMonitor(Gtk.Window):
                 cr.line_to(off_x + x1 * scale, off_y + y1 * scale)
                 cr.stroke()
 
-        # Draw virtual cursor halo + crisp pointer arrow
         sx = off_x + self._cursor_xy[0] * scale
         sy = off_y + self._cursor_xy[1] * scale
 
@@ -293,7 +1284,6 @@ class AgentPiPMonitor(Gtk.Window):
         cr.arc(sx, sy, 11.0, 0.0, 2.0 * math.pi)
         cr.stroke()
 
-        # Pointer arrow polygon
         cr.move_to(sx, sy)
         cr.line_to(sx, sy + 15)
         cr.line_to(sx + 4.2, sy + 11.5)
@@ -308,25 +1298,112 @@ class AgentPiPMonitor(Gtk.Window):
         cr.set_line_width(1.3)
         cr.stroke()
 
+        self._draw_fullscreen_hud(cr, cw)
         return False
+
+    @staticmethod
+    def _rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+        cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+        cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+
+    @staticmethod
+    def _draw_pango_centered(
+        cr: cairo.Context,
+        font_desc: Pango.FontDescription,
+        text: str,
+        bx: float,
+        by: float,
+        bw: float,
+        bh: float,
+    ) -> None:
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(font_desc)
+        layout.set_text(text, -1)
+        tw, th = layout.get_pixel_size()
+        cr.move_to(bx + (bw - tw) * 0.5, by + (bh - th) * 0.5)
+        PangoCairo.show_layout(cr, layout)
+
+    def _draw_fullscreen_hud(self, cr: cairo.Context, cw: int) -> None:
+        if not self._is_fullscreen:
+            self._fs_hud_Takeover_rect = (0.0, 0.0, 0.0, 0.0)
+            self._fs_hud_Exit_rect = (0.0, 0.0, 0.0, 0.0)
+            return
+        if not self._fs_hud_visible and (time.monotonic() - self._fs_enter_ts) >= 2.8:
+            self._fs_hud_Takeover_rect = (0.0, 0.0, 0.0, 0.0)
+            self._fs_hud_Exit_rect = (0.0, 0.0, 0.0, 0.0)
+            return
+
+        bar_w, bar_h = 376.0, 40.0
+        bx = (cw - bar_w) * 0.5
+        by = 10.0
+
+        cr.save()
+        self._rounded_rect(cr, bx, by, bar_w, bar_h, 20.0)
+        cr.set_source_rgba(0.08, 0.10, 0.14, 0.92)
+        cr.fill_preserve()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.16)
+        cr.set_line_width(1.0)
+        cr.stroke()
+
+        font_desc = Pango.FontDescription("Sans Semibold 9.5")
+
+        # Button 1: Toggle Takeover
+        b1_x, b1_y, b1_w, b1_h = bx + 6.0, by + 5.0, 174.0, 30.0
+        self._fs_hud_Takeover_rect = (b1_x, b1_y, b1_w, b1_h)
+        self._rounded_rect(cr, b1_x, b1_y, b1_w, b1_h, 15.0)
+        if self._takeover_active:
+            cr.set_source_rgba(0.08, 0.62, 0.41, 0.96)
+            t1 = "● 接管中 · 点击释放"
+        else:
+            cr.set_source_rgba(0.18, 0.44, 0.92, 0.96)
+            t1 = "接管后台桌面"
+        cr.fill()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.98)
+        self._draw_pango_centered(cr, font_desc, t1, b1_x, b1_y, b1_w, b1_h)
+
+        # Button 2: Exit Fullscreen
+        b2_x, b2_y, b2_w, b2_h = bx + 186.0, by + 5.0, 184.0, 30.0
+        self._fs_hud_Exit_rect = (b2_x, b2_y, b2_w, b2_h)
+        self._rounded_rect(cr, b2_x, b2_y, b2_w, b2_h, 15.0)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.11)
+        cr.fill_preserve()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.20)
+        cr.set_line_width(1.0)
+        cr.stroke()
+        t2 = "退出全屏  (双击 Esc)"
+        cr.set_source_rgba(0.92, 0.95, 1.0, 0.98)
+        self._draw_pango_centered(cr, font_desc, t2, b2_x, b2_y, b2_w, b2_h)
+
+        cr.restore()
 
     def _on_destroy(self, *_args: object) -> None:
         if self._timer_id is not None:
             GLib.source_remove(self._timer_id)
             self._timer_id = None
+        self._engine.close()
         Gtk.main_quit()
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="PiP live monitor for isolated Agent X11 desktop")
+    parser = argparse.ArgumentParser(
+        description="60FPS Zero-Copy XShm PiP monitor & in-place takeover for Agent X11 desktop"
+    )
     parser.add_argument("--agent-display", default=os.environ.get("HCU_DISPLAY", ":99"))
     parser.add_argument("--host-display", default=os.environ.get("HCU_HOST_DISPLAY", ":1"))
     parser.add_argument("--width", type=int, default=800)
     parser.add_argument("--height", type=int, default=500)
     parser.add_argument("--no-keep-above", action="store_true")
+    parser.add_argument(
+        "--takeover",
+        action="store_true",
+        help="Start directly in interactive takeover mode",
+    )
     args = parser.parse_args()
 
-    # Single-instance flock per agent display so auto-open never spawns duplicate PiP windows
     safe_key = "".join(c if (c.isalnum() or c in "_.-") else "_" for c in args.agent_display.strip())
     xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     lock_base = Path(xdg) / "hcu" if (xdg and os.path.isdir(xdg)) else Path(f"/tmp/hcu_uid{os.getuid()}")
@@ -336,19 +1413,17 @@ def main() -> int:
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        # Already running!
         return 0
 
     os.environ["DISPLAY"] = args.host_display
     os.environ["GDK_BACKEND"] = "x11"
 
-    script_path = Path(__file__).resolve().parent / "agent_desktop.sh"
     win = AgentPiPMonitor(
         agent_display=args.agent_display,
-        script_path=script_path,
         width=max(360, args.width),
         height=max(225, args.height),
         keep_above=not args.no_keep_above,
+        initial_takeover=args.takeover,
     )
     win.show_all()
     Gtk.main()

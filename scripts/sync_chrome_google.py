@@ -58,6 +58,7 @@ def sync_google_cookies(
     host_chrome_dir: Path,
     agent_chrome_dir: Path,
     profile_name: str = "Default",
+    disable_chrome_signin: bool = False,
 ) -> dict[str, object]:
     host_prof = host_chrome_dir / profile_name
     src_db = _find_cookie_db(host_prof)
@@ -86,12 +87,13 @@ def sync_google_cookies(
                 pref_data = loaded
         except Exception:
             pref_data = {}
-    signin_cfg = pref_data.get("signin")
-    if not isinstance(signin_cfg, dict):
-        signin_cfg = {}
-    signin_cfg["allowed"] = False
-    signin_cfg["allowed_on_next_startup"] = False
-    pref_data["signin"] = signin_cfg
+    if disable_chrome_signin:
+        signin_cfg = pref_data.get("signin")
+        if not isinstance(signin_cfg, dict):
+            signin_cfg = {}
+        signin_cfg["allowed"] = False
+        signin_cfg["allowed_on_next_startup"] = False
+        pref_data["signin"] = signin_cfg
     prof_cfg = pref_data.get("profile")
     if not isinstance(prof_cfg, dict):
         prof_cfg = {}

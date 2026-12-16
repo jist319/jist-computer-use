@@ -46,9 +46,14 @@ AGENT_DISPLAY="${HCU_DISPLAY:-:99}"
 HOST_DISPLAY="${HCU_HOST_DISPLAY:-:1}"
 GEOMETRY="${HCU_VIRTUAL_GEOMETRY:-2560x1600}"
 COLOR_DEPTH="${HCU_VIRTUAL_DEPTH:-24}"
-DPI="${HCU_VIRTUAL_DPI:-96}"
+if [[ -n "${HCU_VIRTUAL_DPI:-}" ]]; then
+  DPI="$HCU_VIRTUAL_DPI"
+else
+  HOST_XFT_DPI="$(DISPLAY="$HOST_DISPLAY" xrdb -query 2>/dev/null | awk '/Xft\.dpi:/ {print int($2)}' || true)"
+  DPI="${HOST_XFT_DPI:-120}"
+fi
 CHROME_PROFILE_DIR="${HCU_CHROME_USER_DATA_DIR:-$HOME/.config/google-chrome-agent}"
-DEFAULT_GPU_FLAGS="--ozone-platform=x11 --use-gl=angle --use-angle=vulkan --enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE --ignore-gpu-blocklist --enable-gpu-rasterization"
+DEFAULT_GPU_FLAGS="--ozone-platform=x11 --use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist"
 CHROME_GPU_FLAGS="${HCU_CHROME_GPU_FLAGS:-$DEFAULT_GPU_FLAGS}"
 
 STATE_DIR="$HOME/.config/hcu-desktop"
@@ -253,6 +258,18 @@ start_desktop() {
     DISPLAY="$AGENT_DISPLAY" xsetroot -solid "#1e222a" >/dev/null 2>&1 || true
   fi
 
+  # Sync Xft.dpi (e.g. 120 = 125% HiDPI scaling) to match host :1 Chrome & app UI proportions!
+  if command -v xrdb >/dev/null 2>&1; then
+    printf 'Xft.dpi: %s\n' "$DPI" | DISPLAY="$AGENT_DISPLAY" xrdb -merge >/dev/null 2>&1 || true
+  fi
+
+  # Enable 120Hz RandR refresh rate on 2560x1600 VNC-0 so Chrome renders at smooth 120 FPS
+  if [[ "$GEOMETRY" == "2560x1600" ]] && command -v xrandr >/dev/null 2>&1; then
+    DISPLAY="$AGENT_DISPLAY" xrandr --newmode "2560x1600_120" 734.75 2560 2784 3064 3568 1600 1603 1609 1717 -hsync +vsync >/dev/null 2>&1 || true
+    DISPLAY="$AGENT_DISPLAY" xrandr --addmode VNC-0 "2560x1600_120" >/dev/null 2>&1 || true
+    DISPLAY="$AGENT_DISPLAY" xrandr --output VNC-0 --mode "2560x1600_120" >/dev/null 2>&1 || true
+  fi
+
   if ! is_openbox_alive; then
     local ob_args=()
     [[ -f "$OPENBOX_RC" ]] && ob_args=(--config-file "$OPENBOX_RC")
@@ -289,7 +306,7 @@ prepare_chrome_profile() {
     cp -f "$HOME/.config/google-chrome/Default/Bookmarks" "$CHROME_PROFILE_DIR/Default/Bookmarks" 2>/dev/null || true
   fi
 
-  # Prevent "Chrome didn't shut down correctly" infobar & DICE AccountReconcilor cookie wipe
+  # Prevent "Chrome didn't shut down correctly" infobar after stops
   if [[ -f "$CHROME_PROFILE_DIR/Default/Preferences" ]]; then
     "$PYTHON_BIN" - "$CHROME_PROFILE_DIR/Default/Preferences" <<'PY' 2>/dev/null || true
 import json, sys
@@ -299,9 +316,6 @@ data = json.loads(p.read_text(encoding="utf-8"))
 prof = data.setdefault("profile", {})
 prof["exit_type"] = "Normal"
 prof["exited_cleanly"] = True
-signin = data.setdefault("signin", {})
-signin["allowed"] = False
-signin["allowed_on_next_startup"] = False
 p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 PY
   fi
@@ -423,8 +437,10 @@ show_status() {
 }
 
 open_monitor() {
+  local extra_mon_args=("$@")
   start_desktop
   if is_monitor_alive; then
+    DISPLAY="$HOST_DISPLAY" wmctrl -a "Agent 后台实时画面" 2>/dev/null || true
     return 0
   fi
   chmod +x "$SCRIPT_DIR/agent_monitor.py" 2>/dev/null || true
@@ -432,7 +448,8 @@ open_monitor() {
     env DISPLAY="$HOST_DISPLAY" GDK_BACKEND=x11 \
       /usr/bin/python3 "$SCRIPT_DIR/agent_monitor.py" \
       --agent-display "$AGENT_DISPLAY" \
-      --host-display "$HOST_DISPLAY"
+      --host-display "$HOST_DISPLAY" \
+      "${extra_mon_args[@]}"
 }
 
 ensure_monitor() {
@@ -503,6 +520,10 @@ case "$CMD" in
     ensure_monitor
     ;;
   view|peek|takeover)
+    open_monitor --takeover
+    echo "[OK] Opened/focused Agent PiP window in direct interactive takeover mode (no extra VNC window)"
+    ;;
+  vnc)
     open_viewer
     ;;
   stop|down)
