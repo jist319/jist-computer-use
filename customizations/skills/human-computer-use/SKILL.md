@@ -31,8 +31,8 @@ description: >-
 
 ## 2. Best Pattern for Pulling Multi-Platform Creator Data (拉取平台数据)
 
-### Step 1: Identify the Creator Chrome Window (`list_windows`)
-Call `list_windows` once (`7ms`) to lock onto the creator Chrome `window_id` (the user often keeps multiple Chrome windows open). Only call `open_chrome_tabs(..., window_id=<creator_wid>, screenshot_after=false)` for platforms not already open:
+### Step 1: Identify the Creator Chrome Window or Profile (`list_windows` / `profile`)
+Call `list_windows` once (`7ms`) to inspect open Chrome windows and `chrome_profiles` (the user often keeps separate Chrome profiles, e.g. Profile 1 `"您的 Chrome"` for competitor research and Profile 2 `"A学长"` for video publishing). Pass `profile="<profile name or directory>"` (e.g. `profile="A学长"`) or `window_id=<creator_wid>` to `open_chrome_tabs(..., screenshot_after=false)` so tabs open in the exact target account window without cross-account mistakes:
 - **快手**: `https://cp.kuaishou.com/statistics/overview`
 - **B站**: `https://member.bilibili.com/platform/data-up/index`
 - **小红书**: `https://creator.xiaohongshu.com/statistics/account`
@@ -112,7 +112,7 @@ Every step supports `"optional": true` to continue smoothly if an element/popup 
   - `{"action": "dismiss_popup", "optional": true}` / `{"action": "wait_until", "condition": "..."}`
   - `{"action": "autonomous_goal", "goal": "...", "max_steps"?: 7}`
 - **Deterministic Desktop/Keyboard Steps**:
-  - `activate_window` (`window_id`), `open_chrome_tabs` (`urls`, `window_id`), `switch_tab` (`tab_index` 1–9), `click` (`x`, `y`), `move_mouse`, `scroll` (`direction`, `notches`, `x`, `y`), `type_text` (`text`, `clear_first`, `press_enter`), `add_hashtags` (`tags`, `site`, `confirm_key`, `prefix_hash`), `press_key` (`key`), `select_file_dialog` (`file_path`), `confirm_save_dialog`, `wait` (`ms`).
+  - `activate_window` (`window_id`), `open_chrome_tabs` (`urls`, `profile`, `window_id`), `switch_tab` (`tab_index` 1–9), `click` (`x`, `y`), `move_mouse`, `scroll` (`direction`, `notches`, `x`, `y`), `type_text` (`text`, `clear_first`, `press_enter`), `add_hashtags` (`tags`, `site`, `confirm_key`, `prefix_hash`), `press_key` (`key`), `select_file_dialog` (`file_path`), `confirm_save_dialog`, `wait` (`ms`).
 
 ### B. Five-Platform Publishing Pitfalls (Avoid Re-Tries!)
 1. **微信视频号 (`site: "channels"`)**:

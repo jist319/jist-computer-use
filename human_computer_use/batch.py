@@ -73,6 +73,7 @@ def execute_batch_steps(
                     window_id=step.get("window_id"),
                     window_title=step.get("window_title"),
                     new_window=step.get("new_window"),
+                    profile=step.get("profile"),
                 )
             elif act in ("switch_tab", "switch_chrome_tab"):
                 r = switch_chrome_tab_impl(

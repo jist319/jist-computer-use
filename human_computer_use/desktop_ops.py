@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -12,6 +13,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .concurrency import (
+    _sanitize_display_key,
+    get_lock_dir,
     get_other_claimed_windows,
     get_pinned_window,
     pin_session_window,
@@ -85,6 +88,244 @@ def paste_clipboard_text(text: str) -> None:
             pass
 
 
+_CN_NUM_MAP = {
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+    "十": 10,
+}
+
+
+def get_chrome_user_data_dir(display: str | None = None) -> Path:
+    """Return the active Chrome `--user-data-dir` for `display` (`:99` agent dir vs `:1` host dir)."""
+    active_dpy = (display or get_active_display()).strip()
+    if is_virtual_display(active_dpy):
+        return SETTINGS.virtual_chrome_user_data_dir
+    return Path.home() / ".config" / "google-chrome"
+
+
+def _profile_sort_key(dir_name: str) -> tuple[int, int, str]:
+    if dir_name == "Default":
+        return (0, 0, dir_name)
+    m = re.match(r"^Profile\s+(\d+)$", dir_name, flags=re.IGNORECASE)
+    if m:
+        return (1, int(m.group(1)), dir_name)
+    return (2, 0, dir_name)
+
+
+def list_chrome_profiles(
+    display: str | None = None,
+    *,
+    user_data_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Read Chrome `Local State` and return ordered profiles (`Default`=#1, `Profile 1`=#2, ...)."""
+    base_dir = user_data_dir or get_chrome_user_data_dir(display)
+    local_state_path = base_dir / "Local State"
+    info_cache: dict[str, Any] = {}
+    if local_state_path.is_file():
+        try:
+            raw = json.loads(local_state_path.read_text(encoding="utf-8"))
+            cached = raw.get("profile", {}).get("info_cache", {})
+            if isinstance(cached, dict):
+                info_cache = cached
+        except Exception:
+            info_cache = {}
+
+    if not info_cache and (base_dir / "Default").is_dir():
+        info_cache = {"Default": {"name": "Default", "gaia_name": "", "user_name": ""}}
+
+    out: list[dict[str, Any]] = []
+    for idx, dir_key in enumerate(sorted(info_cache.keys(), key=_profile_sort_key), start=1):
+        meta = info_cache.get(dir_key)
+        if not isinstance(meta, dict):
+            meta = {}
+        out.append(
+            {
+                "index": idx,
+                "directory": str(dir_key),
+                "name": str(meta.get("name") or dir_key).strip(),
+                "gaia_name": str(meta.get("gaia_name") or "").strip(),
+                "user_name": str(meta.get("user_name") or "").strip(),
+            }
+        )
+    return out
+
+
+def _parse_profile_ordinal(q_low: str) -> int | None:
+    if q_low.isdigit():
+        val = int(q_low)
+        return val if val >= 1 else None
+    m_num = re.match(r"^(?:第\s*)?(\d+)\s*(?:个|号)?(?:个人资料|资料|号|账号)?$", q_low)
+    if m_num:
+        return int(m_num.group(1))
+    m_prefix = re.match(r"^(?:个人资料|资料|账号|号)\s*(\d+)$", q_low)
+    if m_prefix:
+        return int(m_prefix.group(1))
+    m_cn = re.match(r"^第?\s*([一二两三四五六七八九十])\s*(?:个|号)?(?:个人资料|资料|号|账号)?$", q_low)
+    if m_cn:
+        return _CN_NUM_MAP.get(m_cn.group(1))
+    return None
+
+
+def resolve_chrome_profile(
+    profile_query: str | int,
+    display: str | None = None,
+    *,
+    user_data_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Resolve a human profile name (e.g. `'A学长'`), directory (`'Profile 1'`), email, or 1-based ordinal."""
+    q = str(profile_query).strip()
+    if not q:
+        return None
+    profiles = list_chrome_profiles(display=display, user_data_dir=user_data_dir)
+    if not profiles:
+        if q.lower() in ("default", "1", "默认", "默认资料", "默认个人资料"):
+            return {
+                "index": 1,
+                "directory": "Default",
+                "name": "Default",
+                "gaia_name": "",
+                "user_name": "",
+            }
+        return None
+
+    q_low = q.lower()
+    q_compact = re.sub(r"\s+", "", q_low)
+
+    # 1. Exact directory match (e.g. "Default", "Profile 1", "profile1")
+    for p in profiles:
+        d_low = p["directory"].lower()
+        if q_low == d_low or q_compact == re.sub(r"\s+", "", d_low):
+            return p
+
+    # 2. Exact display name / gaia_name / email match (e.g. "A学长", "您的 Chrome", "creator@example.com")
+    for p in profiles:
+        for field in ("name", "gaia_name", "user_name"):
+            val = p.get(field, "").strip().lower()
+            if val and q_low == val:
+                return p
+
+    # 3. Default aliases
+    if q_low in ("默认", "默认资料", "默认个人资料", "主资料"):
+        for p in profiles:
+            if p["directory"] == "Default":
+                return p
+        return profiles[0]
+
+    # 4. 1-based ordinal index (e.g. "1", "2", "第一个", "第二个", "资料2")
+    ordinal = _parse_profile_ordinal(q_low)
+    if ordinal is not None:
+        for p in profiles:
+            if p["index"] == ordinal:
+                return p
+        return None
+
+    # 5. Unambiguous substring match on name / gaia_name / email (min 2 chars)
+    if len(q_low) >= 2:
+        sub_matches = [
+            p
+            for p in profiles
+            if any(
+                q_low in p.get(field, "").lower()
+                for field in ("name", "gaia_name", "user_name")
+                if p.get(field)
+            )
+        ]
+        if len(sub_matches) == 1:
+            return sub_matches[0]
+
+    return None
+
+
+def _profile_windows_file(display: str) -> Path:
+    return get_lock_dir() / f"profile_windows_{_sanitize_display_key(display)}.json"
+
+
+def get_recorded_window_profiles(
+    display: str | None = None,
+    *,
+    live_wids: set[int] | None = None,
+) -> dict[int, dict[str, str]]:
+    """Return `{window_id: {"directory": ..., "name": ...}}` for known Chrome profile windows."""
+    active_dpy = (display or get_active_display()).strip()
+    path = _profile_windows_file(active_dpy)
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+    except Exception:
+        return {}
+
+    out: dict[int, dict[str, str]] = {}
+    dirty = False
+    for k, v in raw.items():
+        try:
+            wid = int(k)
+        except (TypeError, ValueError):
+            dirty = True
+            continue
+        if live_wids is not None and wid not in live_wids:
+            dirty = True
+            continue
+        if isinstance(v, dict) and v.get("directory"):
+            out[wid] = {
+                "directory": str(v["directory"]),
+                "name": str(v.get("name") or v["directory"]),
+            }
+    if dirty:
+        try:
+            serializable = {str(k): val for k, val in out.items()}
+            path.write_text(json.dumps(serializable, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+    return out
+
+
+def record_window_profile(
+    window_id: int,
+    profile_info: dict[str, Any],
+    display: str | None = None,
+) -> None:
+    """Persist mapping from X11 `window_id` to Chrome `profile_directory`."""
+    active_dpy = (display or get_active_display()).strip()
+    current = get_recorded_window_profiles(active_dpy)
+    current[int(window_id)] = {
+        "directory": str(profile_info["directory"]),
+        "name": str(profile_info.get("name") or profile_info["directory"]),
+    }
+    path = _profile_windows_file(active_dpy)
+    try:
+        serializable = {str(k): val for k, val in current.items()}
+        path.write_text(json.dumps(serializable, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _window_demands_attention(window_id: int) -> bool:
+    """Check if Openbox/WM marked `window_id` with `_NET_WM_STATE_DEMANDS_ATTENTION`."""
+    if not window_id or not shutil.which("xprop"):
+        return False
+    try:
+        out = subprocess.check_output(
+            ["xprop", "-id", str(window_id), "_NET_WM_STATE"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=0.8,
+        )
+        return "_NET_WM_STATE_DEMANDS_ATTENTION" in out
+    except Exception:
+        return False
+
+
 def list_windows_data() -> dict[str, Any]:
     if SETTINGS.auto_start_virtual_display and is_virtual_display():
         try:
@@ -132,7 +373,19 @@ def list_windows_data() -> dict[str, Any]:
                     "focused": (active_id == wid),
                 }
             )
-    return {"active_window_id": active_id, "windows": windows}
+    active_dpy = get_active_display()
+    live_wids = {int(w["window_id"]) for w in windows}
+    recorded_profiles = get_recorded_window_profiles(active_dpy, live_wids=live_wids)
+    for w in windows:
+        p_meta = recorded_profiles.get(int(w["window_id"]))
+        if p_meta:
+            w["chrome_profile"] = p_meta["directory"]
+            w["chrome_profile_name"] = p_meta["name"]
+    return {
+        "active_window_id": active_id,
+        "windows": windows,
+        "chrome_profiles": list_chrome_profiles(active_dpy),
+    }
 
 
 def is_file_picker_window(win: dict[str, Any]) -> bool:
@@ -576,11 +829,13 @@ def build_chrome_launch_command(
     *,
     display: str | None = None,
     new_window: bool = False,
+    profile_directory: str | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Build display-aware Chrome command & environment (isolates `:99` profile + hardware GPU flags)."""
     active_dpy = (display or get_active_display()).strip()
     env = dict(os.environ)
     env["DISPLAY"] = active_dpy
+    profile_args = [f"--profile-directory={profile_directory}"] if profile_directory else []
     win_args = ["--new-window"] if new_window else []
 
     if is_virtual_display(active_dpy):
@@ -619,6 +874,7 @@ def build_chrome_launch_command(
         chrome_cmd = [
             chrome_bin,
             f"--user-data-dir={profile_dir}",
+            *profile_args,
             *password_args,
             "--no-first-run",
             "--no-default-browser-check",
@@ -655,7 +911,7 @@ def build_chrome_launch_command(
             cmd = chrome_cmd
         return cmd, env
 
-    return [chrome_bin, *win_args, *urls], env
+    return [chrome_bin, *profile_args, *win_args, *urls], env
 
 
 def _pick_preferred_chrome_window(chrome_wins: list[dict[str, Any]]) -> int | None:
@@ -680,25 +936,68 @@ def open_chrome_tabs_impl(
     window_id: int | None = None,
     window_title: str | None = None,
     new_window: bool | None = None,
+    profile: str | None = None,
 ) -> dict[str, Any]:
+    active_dpy = get_active_display()
+    resolved_profile: dict[str, Any] | None = None
+    profile_dir_name: str | None = None
+
+    if profile is not None and str(profile).strip():
+        resolved_profile = resolve_chrome_profile(str(profile).strip(), display=active_dpy)
+        if resolved_profile is None:
+            avail = list_chrome_profiles(active_dpy)
+            avail_desc = ", ".join(
+                f"[{p['index']}] {p['directory']} ('{p['name']}')" for p in avail
+            ) or "none"
+            return {
+                "ok": False,
+                "error": (
+                    f"Chrome profile '{profile}' not found on {active_dpy}. "
+                    f"Refusing to open in another profile to prevent cross-account mistakes. "
+                    f"Available profiles: {avail_desc}"
+                ),
+                "available_profiles": avail,
+            }
+        profile_dir_name = resolved_profile["directory"]
+
     clean_urls = [u.strip() for u in urls if u and u.strip()]
     if not clean_urls:
-        return {"ok": False, "error": "No valid URLs provided"}
+        if resolved_profile is not None:
+            clean_urls = ["chrome://newtab"]
+        else:
+            return {"ok": False, "error": "No valid URLs provided"}
 
-    active_dpy = get_active_display()
     wdata = list_windows_data()
     chrome_wins = [
         w for w in wdata["windows"] if "google-chrome" in str(w.get("wm_class", "")).lower()
     ]
     before_chrome_wids = {int(w["window_id"]) for w in chrome_wins}
+    before_titles = {int(w["window_id"]): str(w.get("title", "")) for w in chrome_wins}
+    before_active = wdata["active_window_id"]
     had_existing_chrome = bool(chrome_wins)
 
     target_wid: int | None = window_id
     effective_new_window = bool(new_window) if new_window is not None else False
+    known_profile_wid: int | None = None
+
+    if resolved_profile is not None and target_wid is None and not effective_new_window:
+        other_claims = get_other_claimed_windows(active_dpy)
+        recorded = get_recorded_window_profiles(active_dpy, live_wids=before_chrome_wids)
+        matching_wids = [
+            wid
+            for wid, meta in recorded.items()
+            if meta.get("directory") == profile_dir_name and wid not in other_claims
+        ]
+        if matching_wids:
+            pinned_wid = get_pinned_window(active_dpy)
+            known_profile_wid = (
+                pinned_wid if pinned_wid in matching_wids else matching_wids[-1]
+            )
+            target_wid = known_profile_wid
 
     if effective_new_window:
         target_wid = None
-    else:
+    elif resolved_profile is None:
         if target_wid is None and window_title:
             for w in chrome_wins:
                 if window_title.lower() in str(w.get("title", "")).lower():
@@ -721,6 +1020,10 @@ def open_chrome_tabs_impl(
                 else:
                     target_wid = _pick_preferred_chrome_window(chrome_wins)
 
+    before_demands: dict[int, bool] = {}
+    if resolved_profile is not None and target_wid is None:
+        before_demands = {wid: _window_demands_attention(wid) for wid in before_chrome_wids}
+
     if target_wid is not None and not effective_new_window:
         activate_window_impl(window_id=target_wid)
         time.sleep(0.08)
@@ -734,6 +1037,7 @@ def open_chrome_tabs_impl(
         clean_urls,
         display=active_dpy,
         new_window=effective_new_window,
+        profile_directory=profile_dir_name,
     )
     subprocess.Popen(
         cmd,
@@ -743,13 +1047,17 @@ def open_chrome_tabs_impl(
         start_new_session=True,
     )
 
-    if not had_existing_chrome or effective_new_window:
+    if not had_existing_chrome or effective_new_window or (
+        resolved_profile is not None and target_wid is None
+    ):
         deadline = time.monotonic() + max(3.0, min(8.0, wait_ms / 1000.0))
         while time.monotonic() < deadline:
             time.sleep(0.18)
+            post_data = list_windows_data()
+            post_active = post_data["active_window_id"]
             post_wins = [
                 w
-                for w in list_windows_data()["windows"]
+                for w in post_data["windows"]
                 if "google-chrome" in str(w.get("wm_class", "")).lower()
             ]
             fresh = [w for w in post_wins if int(w["window_id"]) not in before_chrome_wids]
@@ -759,10 +1067,32 @@ def open_chrome_tabs_impl(
             if not had_existing_chrome and post_wins:
                 target_wid = int(post_wins[-1]["window_id"])
                 break
+            if resolved_profile is not None and not effective_new_window:
+                # Chrome routed the tab into an already-open window of this profile!
+                detected_wid: int | None = None
+                for w in post_wins:
+                    wid = int(w["window_id"])
+                    if not before_demands.get(wid, False) and _window_demands_attention(wid):
+                        detected_wid = wid
+                        break
+                if detected_wid is None and post_active != before_active:
+                    if any(int(w["window_id"]) == post_active for w in post_wins):
+                        detected_wid = int(post_active)
+                if detected_wid is None:
+                    for w in post_wins:
+                        wid = int(w["window_id"])
+                        if wid in before_titles and str(w.get("title", "")) != before_titles[wid]:
+                            detected_wid = wid
+                            break
+                if detected_wid is not None:
+                    target_wid = detected_wid
+                    break
     elif wait_ms > 0:
         time.sleep(min(8.0, wait_ms / 1000.0))
 
     if target_wid is not None:
+        if resolved_profile is not None:
+            record_window_profile(target_wid, resolved_profile, display=active_dpy)
         pin_session_window(target_wid, active_dpy)
 
     if activate:
@@ -770,7 +1100,7 @@ def open_chrome_tabs_impl(
             activate_window_impl(window_id=target_wid)
         else:
             activate_window_impl(wm_class="google-chrome")
-    return {
+    out_res: dict[str, Any] = {
         "ok": True,
         "action": "open_chrome_tabs",
         "display": active_dpy,
@@ -781,6 +1111,10 @@ def open_chrome_tabs_impl(
         "pinned_window_id": get_pinned_window(active_dpy),
         "urls": clean_urls,
     }
+    if resolved_profile is not None:
+        out_res["chrome_profile"] = resolved_profile["directory"]
+        out_res["chrome_profile_name"] = resolved_profile["name"]
+    return out_res
 
 
 def switch_chrome_tab_impl(

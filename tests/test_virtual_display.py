@@ -9,7 +9,14 @@ import pytest
 
 from human_computer_use import desktop_ops, x11_driver
 from human_computer_use.config import load_settings
-from human_computer_use.desktop_ops import build_chrome_launch_command
+from human_computer_use.desktop_ops import (
+    build_chrome_launch_command,
+    get_recorded_window_profiles,
+    list_chrome_profiles,
+    open_chrome_tabs_impl,
+    record_window_profile,
+    resolve_chrome_profile,
+)
 from human_computer_use.x11_driver import is_virtual_display, resolve_display_target
 
 
@@ -170,5 +177,104 @@ def test_surgical_google_cookie_sync_preserves_other_agent_sites(tmp_path: Path)
         (".xiaohongshu.com", "web_session", b"v11_agent_xhs_must_stay"),
         (".youtube.com", "LOGIN_INFO", b"v11_yt"),
     ]
+
+
+def test_chrome_multi_profile_resolution_and_safety_guard(tmp_path: Path, monkeypatch) -> None:
+    import json
+
+    from human_computer_use import concurrency
+
+    agent_dir = tmp_path / "chrome-agent"
+    agent_dir.mkdir(parents=True)
+    local_state = {
+        "profile": {
+            "info_cache": {
+                "Profile 1": {
+                    "name": "A学长",
+                    "gaia_name": "",
+                    "user_name": "",
+                },
+                "Default": {
+                    "name": "您的 Chrome",
+                    "gaia_name": "Creator User",
+                    "user_name": "creator@example.com",
+                },
+            }
+        }
+    }
+    (agent_dir / "Local State").write_text(
+        json.dumps(local_state, ensure_ascii=False), encoding="utf-8"
+    )
+
+    lock_dir = tmp_path / "locks"
+    patched = replace(
+        desktop_ops.SETTINGS,
+        default_display=":99",
+        host_display=":1",
+        virtual_chrome_user_data_dir=agent_dir,
+        lock_dir=lock_dir,
+    )
+    monkeypatch.setattr(desktop_ops, "SETTINGS", patched)
+    monkeypatch.setattr(x11_driver, "SETTINGS", patched)
+    monkeypatch.setattr(concurrency, "SETTINGS", patched)
+    monkeypatch.setattr(desktop_ops, "get_active_display", lambda: ":99")
+
+    profiles = list_chrome_profiles(":99")
+    assert [p["directory"] for p in profiles] == ["Default", "Profile 1"]
+    assert profiles[0]["index"] == 1
+    assert profiles[1]["index"] == 2
+    assert profiles[1]["name"] == "A学长"
+
+    assert resolve_chrome_profile("A学长", ":99")["directory"] == "Profile 1"
+    assert resolve_chrome_profile("a学长", ":99")["directory"] == "Profile 1"
+    assert resolve_chrome_profile("学长", ":99")["directory"] == "Profile 1"
+    assert resolve_chrome_profile("Profile 1", ":99")["directory"] == "Profile 1"
+    assert resolve_chrome_profile("profile1", ":99")["directory"] == "Profile 1"
+    assert resolve_chrome_profile("2", ":99")["directory"] == "Profile 1"
+    assert resolve_chrome_profile("第二个", ":99")["directory"] == "Profile 1"
+    assert resolve_chrome_profile("第2个个人资料", ":99")["directory"] == "Profile 1"
+    assert resolve_chrome_profile("资料2", ":99")["directory"] == "Profile 1"
+
+    assert resolve_chrome_profile("Default", ":99")["directory"] == "Default"
+    assert resolve_chrome_profile("默认", ":99")["directory"] == "Default"
+    assert resolve_chrome_profile("第一个", ":99")["directory"] == "Default"
+    assert resolve_chrome_profile("creator@example.com", ":99")["directory"] == "Default"
+    assert resolve_chrome_profile("不存在的号", ":99") is None
+
+    v_cmd, _ = build_chrome_launch_command(
+        "/opt/google/chrome/chrome",
+        ["https://creator.douyin.com"],
+        display=":99",
+        profile_directory="Profile 1",
+    )
+    assert "--profile-directory=Profile 1" in v_cmd
+
+    h_cmd, _ = build_chrome_launch_command(
+        "/opt/google/chrome/chrome",
+        ["https://example.com"],
+        display=":1",
+        profile_directory="Profile 1",
+    )
+    assert h_cmd == [
+        "/opt/google/chrome/chrome",
+        "--profile-directory=Profile 1",
+        "https://example.com",
+    ]
+
+    # Typo safety guard: must NOT silently open in Default!
+    bad_res = open_chrome_tabs_impl(
+        urls=["https://creator.douyin.com"],
+        profile="不存在的号",
+    )
+    assert bad_res["ok"] is False
+    assert "Refusing to open in another profile" in bad_res["error"]
+    assert len(bad_res["available_profiles"]) == 2
+
+    # Window <-> Profile persistence & stale window pruning
+    record_window_profile(12345, profiles[1], display=":99")
+    record_window_profile(99999, profiles[0], display=":99")
+    pruned = get_recorded_window_profiles(":99", live_wids={12345})
+    assert pruned == {12345: {"directory": "Profile 1", "name": "A学长"}}
+
 
 

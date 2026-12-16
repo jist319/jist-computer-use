@@ -72,7 +72,8 @@ SERVER_INSTRUCTIONS = (
     "(`wait_until_text`), local wheel/time-drum scrolling (`scroll_to_text`), hover-triggered cover buttons (`hover_element` / "
     "`locate_and_hover`), and site-aware single-space `#hashtags` (`site='channels'` auto-uses `space` confirm; `site='bilibili'` "
     "`prefix_hash=False` enters Return-separated tag pills) into ONE `run_smart_flow(screenshot_after=False)` call! "
-    "4) PARALLEL TABS & 1-SECOND FILE PICKER: Use `open_chrome_tabs` (pass `window_id` when multiple Chrome windows exist) "
+    "4) PARALLEL TABS, MULTI-PROFILE & 1-SECOND FILE PICKER: Use `open_chrome_tabs` (pass `profile='<name or directory>'` "
+    "such as `profile='A学长'` or `profile='Default'` to target a specific Chrome profile without cross-account mistakes, or pass `window_id`) "
     "and ALWAYS use `select_file_dialog` (`Ctrl+L` path paste) instead of browsing GTK folders visually. "
     "5) COORDINATE SCALING & SAFETY: `screenshot` defaults to 1280x800 (`detail='standard'`) with auto-scaling; "
     "`get_screen_map` and `jev_inspect` return native desktop pixels (`coordinate_space='desktop'`). "
@@ -336,9 +337,10 @@ def open_chrome_tabs(
     window_id: int | None = None,
     window_title: str | None = None,
     new_window: bool | None = None,
+    profile: str | None = None,
     screenshot_after: bool = True,
 ) -> list[ImageContent | TextContent]:
-    """Open multiple URLs concurrently in Chrome (auto-spawns an isolated `--new-window` when another concurrent conversation already claims the open Chrome window, or pass `new_window=True` explicitly)."""
+    """Open URLs in Chrome. Pass `profile` (e.g. display name `'A学长'`, directory `'Default'` / `'Profile 1'`, email, or 1-based index `'1'` / `'2'`) to open directly inside that Chrome profile's window and pin this conversation to it (prevents cross-account mistakes)."""
 
     def _run(_seq: int) -> tuple[list[ImageContent | TextContent], dict[str, Any]]:
         res = open_chrome_tabs_impl(
@@ -348,6 +350,7 @@ def open_chrome_tabs(
             window_id=window_id,
             window_title=window_title,
             new_window=new_window,
+            profile=profile,
         )
         return format_result(res, screenshot_after=screenshot_after, settle_ms=150), res
 
@@ -360,6 +363,7 @@ def open_chrome_tabs(
             "window_id": window_id,
             "window_title": window_title,
             "new_window": new_window,
+            "profile": profile,
             "screenshot_after": screenshot_after,
         },
         _run,
