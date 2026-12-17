@@ -16,8 +16,10 @@ from __future__ import annotations
 import argparse
 import ctypes
 import fcntl
+import json
 import math
 import os
+import shutil
 import subprocess
 import time
 from collections import deque
@@ -689,6 +691,7 @@ class AgentPiPMonitor(Gtk.Window):
         self._fs_enter_ts: float = 0.0
         self._fs_hud_visible: bool = False
         self._fs_hud_Takeover_rect: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self._fs_hud_Switch_rect: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
         self._fs_hud_Exit_rect: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
         self._last_esc_ts: float = 0.0
 
@@ -780,6 +783,14 @@ class AgentPiPMonitor(Gtk.Window):
         pin_btn.connect("toggled", self._on_toggle_pin)
         hbar.pack_end(pin_btn)
 
+        win_btn = Gtk.Button()
+        win_box, _, _ = _make_pill_content("focus-windows-symbolic", "窗口")
+        win_btn.add(win_box)
+        win_btn.get_style_context().add_class("hcu-pill")
+        win_btn.set_tooltip_text("切换后台打开的软件与 Chrome 窗口（接管时也可按 Ctrl + ` 快速轮换）")
+        win_btn.connect("clicked", self._on_open_window_menu)
+        hbar.pack_end(win_btn)
+
         self._canvas = Gtk.DrawingArea()
         self._canvas.set_size_request(360, 225)
         self._canvas.add_events(
@@ -861,6 +872,175 @@ class AgentPiPMonitor(Gtk.Window):
             interval_ms, self._on_timer, priority=GLib.PRIORITY_LOW
         )
 
+    def _list_remote_windows(self) -> tuple[int | None, list[dict[str, object]]]:
+        env = dict(os.environ)
+        env["DISPLAY"] = self.agent_display_name
+        wmctrl_bin = shutil.which("wmctrl") or os.path.expanduser("~/.local/bin/wmctrl")
+        active_wid: int | None = None
+        try:
+            act_out = subprocess.check_output(
+                ["xdotool", "getactivewindow"],
+                env=env,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=0.8,
+            ).strip()
+            if act_out:
+                active_wid = int(act_out)
+        except Exception:
+            pass
+
+        safe_key = "".join(
+            c if (c.isalnum() or c in "_.-") else "_" for c in self.agent_display_name.strip()
+        )
+        xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        base = Path(xdg) / "hcu" if (xdg and os.path.isdir(xdg)) else Path(f"/tmp/hcu_uid{os.getuid()}")
+        prof_map: dict[int, str] = {}
+        prof_file = base / f"profile_windows_{safe_key}.json"
+        if prof_file.is_file():
+            try:
+                raw_p = json.loads(prof_file.read_text(encoding="utf-8"))
+                if isinstance(raw_p, dict):
+                    for k, v in raw_p.items():
+                        if isinstance(v, dict) and v.get("name"):
+                            prof_map[int(k)] = str(v["name"])
+            except Exception:
+                pass
+
+        wins: list[dict[str, object]] = []
+        if wmctrl_bin and os.path.exists(wmctrl_bin):
+            try:
+                raw = subprocess.check_output(
+                    [wmctrl_bin, "-l", "-x"],
+                    env=env,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=1.2,
+                )
+                for line in raw.splitlines():
+                    parts = line.split(None, 4)
+                    if len(parts) < 4:
+                        continue
+                    hex_id, _desk, wm_class = parts[0], parts[1], parts[2]
+                    title = parts[4].strip() if len(parts) >= 5 else wm_class
+                    wid = int(hex_id, 16)
+                    cls_l = wm_class.lower()
+                    if "google-chrome" in cls_l:
+                        p_name = prof_map.get(wid)
+                        app_tag = f"Chrome · {p_name}" if p_name else "Chrome"
+                        clean_title = title.replace(" - Google Chrome", "").strip() or "新标签页"
+                    elif "wechat" in cls_l:
+                        app_tag = "微信"
+                        clean_title = title or "微信"
+                    elif "wps" in cls_l or "et" in cls_l or "wpp" in cls_l:
+                        app_tag = "WPS"
+                        clean_title = title
+                    else:
+                        app_tag = wm_class.split(".")[-1]
+                        clean_title = title
+                    if len(clean_title) > 42:
+                        clean_title = clean_title[:41] + "…"
+                    wins.append(
+                        {
+                            "wid": wid,
+                            "hex_id": hex_id,
+                            "app_tag": app_tag,
+                            "title": clean_title,
+                            "active": (wid == active_wid),
+                        }
+                    )
+            except Exception:
+                pass
+        return active_wid, wins
+
+    def _activate_remote_window(self, target_wid: int) -> None:
+        env = dict(os.environ)
+        env["DISPLAY"] = self.agent_display_name
+        wmctrl_bin = shutil.which("wmctrl") or os.path.expanduser("~/.local/bin/wmctrl")
+        if wmctrl_bin and os.path.exists(wmctrl_bin):
+            subprocess.run(
+                [wmctrl_bin, "-i", "-a", hex(int(target_wid))],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        subprocess.run(
+            ["xdotool", "windowraise", str(target_wid), "windowactivate", str(target_wid)],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        subprocess.run(
+            ["xdotool", "mousemove_relative", "--", "1", "0"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        subprocess.run(
+            ["xdotool", "mousemove_relative", "--", "-1", "0"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        self._last_user_input_ts = time.monotonic()
+        self._schedule_timer(8)
+        if self._engine.grab_frame():
+            self._canvas.queue_draw()
+        if self._takeover_active:
+            self._canvas.grab_focus()
+
+    def _cycle_remote_window(self) -> None:
+        active_wid, wins = self._list_remote_windows()
+        if len(wins) <= 1:
+            if len(wins) == 1:
+                self._activate_remote_window(int(wins[0]["wid"]))
+            return
+        cur_idx = 0
+        for i, w in enumerate(wins):
+            if int(w["wid"]) == active_wid:
+                cur_idx = i
+                break
+        next_w = wins[(cur_idx + 1) % len(wins)]
+        self._activate_remote_window(int(next_w["wid"]))
+
+    def _popup_window_menu(self, anchor_widget: Gtk.Widget | None = None, trigger_event: Gdk.Event | None = None) -> None:
+        _active_wid, wins = self._list_remote_windows()
+        menu = Gtk.Menu()
+        if not wins:
+            empty_item = Gtk.MenuItem(label="后台暂无打开的软件窗口")
+            empty_item.set_sensitive(False)
+            menu.append(empty_item)
+        else:
+            for idx, w in enumerate(wins, start=1):
+                prefix = "● " if w["active"] else "    "
+                lbl = f"{prefix}{idx}. [{w['app_tag']}]  {w['title']}"
+                item = Gtk.MenuItem(label=lbl)
+                wid = int(w["wid"])
+                item.connect("activate", lambda _mi, target=wid: self._activate_remote_window(target))
+                menu.append(item)
+            if len(wins) >= 2:
+                menu.append(Gtk.SeparatorMenuItem())
+                hint = Gtk.MenuItem(label="快捷键：接管状态下按 Ctrl + ` 循环切换窗口")
+                hint.set_sensitive(False)
+                menu.append(hint)
+        menu.show_all()
+        if anchor_widget is not None:
+            menu.popup_at_widget(
+                anchor_widget,
+                Gdk.Gravity.SOUTH_WEST,
+                Gdk.Gravity.NORTH_WEST,
+                trigger_event,
+            )
+        else:
+            menu.popup_at_pointer(trigger_event)
+
+    def _on_open_window_menu(self, btn: Gtk.Button) -> None:
+        self._popup_window_menu(anchor_widget=btn, trigger_event=None)
+
     def _on_toggle_pin(self, btn: Gtk.ToggleButton) -> None:
         self._keep_above = bool(btn.get_active())
         if not self._is_fullscreen:
@@ -908,7 +1088,7 @@ class AgentPiPMonitor(Gtk.Window):
             self._fs_hud_visible = False
             return False
         cw = max(1, self._canvas.get_allocated_width())
-        near_top_center = abs(ex - cw * 0.5) <= 260.0
+        near_top_center = abs(ex - cw * 0.5) <= 300.0
         was_visible = self._fs_hud_visible
         if ey <= 6.0 and near_top_center:
             self._fs_hud_visible = True
@@ -928,6 +1108,7 @@ class AgentPiPMonitor(Gtk.Window):
             return False
         if hud_active and (
             self._point_in_rect(event.x, event.y, self._fs_hud_Exit_rect)
+            or self._point_in_rect(event.x, event.y, self._fs_hud_Switch_rect)
             or self._point_in_rect(event.x, event.y, self._fs_hud_Takeover_rect)
         ):
             return True
@@ -945,6 +1126,9 @@ class AgentPiPMonitor(Gtk.Window):
             if self._fs_hud_visible:
                 if self._point_in_rect(event.x, event.y, self._fs_hud_Exit_rect):
                     self.unfullscreen()
+                    return True
+                if self._point_in_rect(event.x, event.y, self._fs_hud_Switch_rect):
+                    self._popup_window_menu(anchor_widget=None, trigger_event=event)
                     return True
                 if self._point_in_rect(event.x, event.y, self._fs_hud_Takeover_rect):
                     self._takeover_btn.set_active(not self._takeover_active)
@@ -1070,6 +1254,12 @@ class AgentPiPMonitor(Gtk.Window):
         alt_or_super = bool(
             event.state & (Gdk.ModifierType.MOD1_MASK | Gdk.ModifierType.SUPER_MASK)
         )
+
+        # Ctrl + ` (Ctrl + Grave/Tilde) cycles windows inside :99 (since host GNOME eats Alt+Tab!)
+        if ctrl_held and kv in (Gdk.KEY_grave, Gdk.KEY_asciitilde):
+            self._im.reset()
+            self._cycle_remote_window()
+            return True
 
         if ctrl_held or alt_or_super:
             if not self._im_preedit_active:
@@ -1330,14 +1520,16 @@ class AgentPiPMonitor(Gtk.Window):
     def _draw_fullscreen_hud(self, cr: cairo.Context, cw: int) -> None:
         if not self._is_fullscreen:
             self._fs_hud_Takeover_rect = (0.0, 0.0, 0.0, 0.0)
+            self._fs_hud_Switch_rect = (0.0, 0.0, 0.0, 0.0)
             self._fs_hud_Exit_rect = (0.0, 0.0, 0.0, 0.0)
             return
         if not self._fs_hud_visible and (time.monotonic() - self._fs_enter_ts) >= 2.8:
             self._fs_hud_Takeover_rect = (0.0, 0.0, 0.0, 0.0)
+            self._fs_hud_Switch_rect = (0.0, 0.0, 0.0, 0.0)
             self._fs_hud_Exit_rect = (0.0, 0.0, 0.0, 0.0)
             return
 
-        bar_w, bar_h = 376.0, 40.0
+        bar_w, bar_h = 496.0, 40.0
         bx = (cw - bar_w) * 0.5
         by = 10.0
 
@@ -1352,7 +1544,7 @@ class AgentPiPMonitor(Gtk.Window):
         font_desc = Pango.FontDescription("Sans Semibold 9.5")
 
         # Button 1: Toggle Takeover
-        b1_x, b1_y, b1_w, b1_h = bx + 6.0, by + 5.0, 174.0, 30.0
+        b1_x, b1_y, b1_w, b1_h = bx + 6.0, by + 5.0, 168.0, 30.0
         self._fs_hud_Takeover_rect = (b1_x, b1_y, b1_w, b1_h)
         self._rounded_rect(cr, b1_x, b1_y, b1_w, b1_h, 15.0)
         if self._takeover_active:
@@ -1365,8 +1557,20 @@ class AgentPiPMonitor(Gtk.Window):
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.98)
         self._draw_pango_centered(cr, font_desc, t1, b1_x, b1_y, b1_w, b1_h)
 
-        # Button 2: Exit Fullscreen
-        b2_x, b2_y, b2_w, b2_h = bx + 186.0, by + 5.0, 184.0, 30.0
+        # Button 2: Switch Window
+        bs_x, bs_y, bs_w, bs_h = bx + 180.0, by + 5.0, 126.0, 30.0
+        self._fs_hud_Switch_rect = (bs_x, bs_y, bs_w, bs_h)
+        self._rounded_rect(cr, bs_x, bs_y, bs_w, bs_h, 15.0)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.11)
+        cr.fill_preserve()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.20)
+        cr.set_line_width(1.0)
+        cr.stroke()
+        cr.set_source_rgba(0.92, 0.95, 1.0, 0.98)
+        self._draw_pango_centered(cr, font_desc, "切换窗口 ▾", bs_x, bs_y, bs_w, bs_h)
+
+        # Button 3: Exit Fullscreen
+        b2_x, b2_y, b2_w, b2_h = bx + 312.0, by + 5.0, 178.0, 30.0
         self._fs_hud_Exit_rect = (b2_x, b2_y, b2_w, b2_h)
         self._rounded_rect(cr, b2_x, b2_y, b2_w, b2_h, 15.0)
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.11)
@@ -1374,7 +1578,7 @@ class AgentPiPMonitor(Gtk.Window):
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.20)
         cr.set_line_width(1.0)
         cr.stroke()
-        t2 = "退出全屏  (双击 Esc)"
+        t2 = "退出全屏 (双击 Esc)"
         cr.set_source_rgba(0.92, 0.95, 1.0, 0.98)
         self._draw_pango_centered(cr, font_desc, t2, b2_x, b2_y, b2_w, b2_h)
 
