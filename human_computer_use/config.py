@@ -1,4 +1,4 @@
-"""Centralized configuration for human-computer-use (including TypeSafe JEV settings)."""
+"""Centralized configuration for human-computer-use (including Gemini Decision 2 settings)."""
 
 from __future__ import annotations
 
@@ -64,18 +64,23 @@ def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
         return default
 
 
-def resolve_typesafe_api_key(dotenv_path: Path | None = None) -> str:
-    """Resolve TYPESAFE_API_KEY dynamically from env or .env (supports hot-reload after editing .env)."""
-    for env_key in ("TYPESAFE_API_KEY", "HCU_TYPESAFE_API_KEY"):
+def resolve_gemini_api_key(dotenv_path: Path | None = None) -> str:
+    """Resolve GEMINI_API_KEY dynamically from env or .env (supports hot-reload after editing .env)."""
+    key_names = ("GEMINI_API_KEY", "HCU_GEMINI_API_KEY", "GOOGLE_API_KEY")
+    for env_key in key_names:
         val = os.environ.get(env_key, "").strip()
         if val:
             return val
     disk_vals = parse_dotenv_file(dotenv_path or (PROJECT_ROOT / ".env"))
-    for env_key in ("TYPESAFE_API_KEY", "HCU_TYPESAFE_API_KEY"):
+    for env_key in key_names:
         val = disk_vals.get(env_key, "").strip()
         if val:
             return val
     return ""
+
+
+# Backward-compatible alias for legacy external imports
+resolve_typesafe_api_key = resolve_gemini_api_key
 
 
 @dataclass(frozen=True)
@@ -91,13 +96,16 @@ class Settings:
     max_error_screenshots: int = 30
     default_speed_factor: float = 2.6
     default_jitter: float = 0.3
-    typesafe_base_url: str = "https://api.typesafe.ai"
-    typesafe_model: str = "jev-1.14.0"
-    jev_min_visible_prob: float = 0.55
-    jev_min_box_confidence: float = 0.60
-    jev_refine_below_confidence: float = 0.78
-    jev_safety_halt_prob: float = 0.72
-    jev_timeout_sec: float = 15.0
+    gemini_base_url: str = "https://generativelanguage.googleapis.com"
+    gemini_decision_model: str = "gemini-decision-2"
+    decision_l1_min_confidence: float = 0.72
+    decision_min_visible_prob: float = 0.55
+    decision_min_confidence: float = 0.58
+    decision_grid_size: int = 15
+    decision_refine_pass2: bool = True
+    decision_safety_halt_prob: float = 0.72
+    decision_timeout_sec: float = 15.0
+    smart_step_auto_heal_retries: int = 2
     default_display: str = ""
     host_display: str = _INITIAL_HOST_DISPLAY
     auto_start_virtual_display: bool = True
@@ -108,6 +116,22 @@ class Settings:
     )
     display_lock_timeout_sec: float = 120.0
     lock_dir: Path | None = None
+
+    @property
+    def jev_min_visible_prob(self) -> float:
+        return self.decision_min_visible_prob
+
+    @property
+    def jev_min_box_confidence(self) -> float:
+        return self.decision_min_confidence
+
+    @property
+    def jev_safety_halt_prob(self) -> float:
+        return self.decision_safety_halt_prob
+
+    @property
+    def jev_timeout_sec(self) -> float:
+        return self.decision_timeout_sec
 
     @property
     def server_log_path(self) -> Path:
@@ -151,6 +175,13 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
     raw_lock_dir = os.environ.get("HCU_LOCK_DIR", "").strip()
     lock_dir = Path(raw_lock_dir).expanduser().resolve() if raw_lock_dir else None
 
+    raw_base_url = (
+        os.environ.get("HCU_GEMINI_BASE_URL")
+        or os.environ.get("GEMINI_BASE_URL")
+        or "https://generativelanguage.googleapis.com"
+    )
+    grid_sz = min(15, max(4, _env_int("HCU_DECISION_GRID_SIZE", 15, minimum=4)))
+
     return Settings(
         project_root=PROJECT_ROOT,
         log_dir=log_dir,
@@ -163,17 +194,36 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
         max_error_screenshots=_env_int("HCU_MAX_ERROR_SCREENSHOTS", 30),
         default_speed_factor=_env_float("HCU_DEFAULT_SPEED_FACTOR", 2.6, minimum=0.3),
         default_jitter=_env_float("HCU_DEFAULT_JITTER", 0.3, minimum=0.0),
-        typesafe_base_url=os.environ.get("TYPESAFE_BASE_URL", "https://api.typesafe.ai")
-        .strip()
-        .rstrip("/"),
-        typesafe_model=os.environ.get("TYPESAFE_MODEL", "jev-1.14.0").strip() or "jev-1.14.0",
-        jev_min_visible_prob=_env_float("HCU_JEV_MIN_VISIBLE_PROB", 0.55, minimum=0.05),
-        jev_min_box_confidence=_env_float("HCU_JEV_MIN_BOX_CONFIDENCE", 0.60, minimum=0.05),
-        jev_refine_below_confidence=_env_float(
-            "HCU_JEV_REFINE_BELOW_CONFIDENCE", 0.78, minimum=0.0
+        gemini_base_url=raw_base_url.strip().rstrip("/"),
+        gemini_decision_model=os.environ.get(
+            "HCU_GEMINI_DECISION_MODEL",
+            os.environ.get("GEMINI_DECISION_MODEL", "gemini-decision-2"),
+        ).strip()
+        or "gemini-decision-2",
+        decision_l1_min_confidence=_env_float("HCU_DECISION_L1_MIN_CONFIDENCE", 0.72, minimum=0.1),
+        decision_min_visible_prob=_env_float(
+            "HCU_DECISION_MIN_VISIBLE_PROB",
+            _env_float("HCU_JEV_MIN_VISIBLE_PROB", 0.55, minimum=0.05),
+            minimum=0.05,
         ),
-        jev_safety_halt_prob=_env_float("HCU_JEV_SAFETY_HALT_PROB", 0.72, minimum=0.2),
-        jev_timeout_sec=_env_float("HCU_JEV_TIMEOUT_SEC", 15.0, minimum=2.0),
+        decision_min_confidence=_env_float(
+            "HCU_DECISION_MIN_CONFIDENCE",
+            _env_float("HCU_JEV_MIN_BOX_CONFIDENCE", 0.58, minimum=0.05),
+            minimum=0.05,
+        ),
+        decision_grid_size=grid_sz,
+        decision_refine_pass2=_env_bool("HCU_DECISION_REFINE_PASS2", True),
+        decision_safety_halt_prob=_env_float(
+            "HCU_DECISION_SAFETY_HALT_PROB",
+            _env_float("HCU_JEV_SAFETY_HALT_PROB", 0.72, minimum=0.2),
+            minimum=0.2,
+        ),
+        decision_timeout_sec=_env_float(
+            "HCU_DECISION_TIMEOUT_SEC",
+            _env_float("HCU_JEV_TIMEOUT_SEC", 15.0, minimum=2.0),
+            minimum=2.0,
+        ),
+        smart_step_auto_heal_retries=_env_int("HCU_SMART_STEP_AUTO_HEAL_RETRIES", 2, minimum=0),
         default_display=default_display,
         host_display=host_display,
         auto_start_virtual_display=_env_bool("HCU_AUTO_START_VIRTUAL_DISPLAY", True),

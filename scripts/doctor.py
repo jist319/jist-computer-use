@@ -83,17 +83,17 @@ def main() -> int:
         status = "[OK]" if p else "[WARN]"
         print(f"{status} Binary {b:<9}: {p or 'not found'}")
 
-    # Check TypeSafe JEV configuration
-    jev = diag.get("jev") or {}
-    if jev.get("api_key_configured"):
+    # Check Gemini Decision 2 configuration
+    dec = diag.get("gemini_decision") or diag.get("jev") or {}
+    if dec.get("api_key_configured"):
         print(
-            f"[OK] TypeSafe JEV     : key={jev['api_key_preview']} "
-            f"(model={jev['model']}, url={jev['base_url']})"
+            f"[OK] Gemini Decision 2: key={dec['api_key_preview']} "
+            f"(model={dec['model']}, L2_grid={dec.get('l2_grid_size', '15x15')}, url={dec['base_url']})"
         )
     else:
         print(
-            f"[WARN] TypeSafe JEV   : TYPESAFE_API_KEY not set yet in {jev.get('env_file')} "
-            "(needed for jev_inspect / run_smart_flow)"
+            f"[WARN] Gemini Decision: GEMINI_API_KEY not set yet in {dec.get('env_file')} "
+            "(paste GEMINI_API_KEY=<your_key> into .env — hot-reloaded automatically)"
         )
 
     # Check log directory & files

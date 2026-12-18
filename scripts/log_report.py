@@ -58,10 +58,17 @@ def main() -> int:
     print(f"Loaded records   : {len(records)} (sessions: {len(sessions)}, latest: {sessions[-1] if sessions else '-'})")
     if args.session:
         print(f"Session filter   : {args.session}")
+    dec_calls = summary.get("decision_api_call_count", summary.get("jev_api_call_count", 0))
+    l1_calls = summary.get("l1_text_call_count", 0)
+    l2_calls = summary.get("l2_vision_call_count", 0)
+    dec_ms = summary.get("total_decision_api_ms", summary.get("total_jev_api_ms", 0))
+    in_toks = summary.get("total_decision_input_tokens", 0)
+    est_usd = (in_toks / 1_000_000.0) * 0.10
     print(
         f"Tool calls       : {summary['tool_call_count']} "
         f"(sub-steps: {summary['batch_step_count']}, "
-        f"JEV calls: {summary.get('jev_api_call_count', 0)} / {_fmt_sec(summary.get('total_jev_api_ms', 0))}, "
+        f"Decision API: {dec_calls} [L1_text={l1_calls}, L2_img={l2_calls}] / {_fmt_sec(dec_ms)} / "
+        f"{in_toks} in_toks (~${est_usd:.4f}), "
         f"errors: {summary['error_count']})"
     )
 

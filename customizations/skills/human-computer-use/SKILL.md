@@ -2,18 +2,20 @@
 name: human-computer-use
 description: >-
   High-speed, zero-CDP desktop and creator-platform automation via the
-  human-computer-use MCP server (Local ONNX RapidOCR Screen DOM + TypeSafe JEV
-  choice+box autopilot + HumanMoveMouse physical X11 trajectories). MUST read
+  human-computer-use MCP server (Local ONNX RapidOCR Screen DOM + Gemini Decision 2
+  L1 pure-text / L2 15x15 visual grid autopilot + HumanMoveMouse physical X11 trajectories). MUST read
   before calling any human-computer-use MCP tool, pulling creator analytics/platform
   data (抖音, 小红书, 快手, B站, 视频号, X, YouTube), publishing videos/posts, or
   operating local Linux X11 GUI apps (Chrome, WPS, WeChat).
 ---
 
-# `human-computer-use` High-Speed Playbook (v2.6+)
+# `human-computer-use` High-Speed Playbook (v2.8+)
 
-`human-computer-use` combines three zero-CDP layers so desktop & creator-platform tasks run **5–12x faster** without returning heavy screenshots to the main LLM:
+`human-computer-use` combines three zero-CDP layers so desktop & creator-platform tasks run **5–12x faster** without returning heavy screenshots or forcing single-step round-trips to the main LLM:
 1. **Local ONNX Screen DOM + Local Micro-Loops (`get_screen_map`, `click_element`, `wait_until_text`, `scroll_to_text`, `hover_element`, ~0.5s)**: Converts the live `2560x1600` X11 screen into a compact row-aligned `[#ID]` text & table map via local `RapidOCR` (zero image tokens), waits for upload completion locally, and scrolls long forms or time-picker drums (`18` / `07`) in 1 local step.
-2. **Hybrid TypeSafe JEV (`jev-1.14.0`) Autopilot (`jev_autopilot` / `run_smart_flow`, ~0.8s/step)**: Combines `RapidOCR` exact `[#ID]` text boxes with JEV `choice + box + noul` visual reasoning for unlabeled switches, hover-only cover boxes, popups, and autonomous multi-step menu navigation.
+2. **Gemini Decision 2 (`gemini-decision-2`) L1 Pure-Text + L2 15x15 Visual Grid Engine (`run_smart_flow` / `jev_autopilot`, ~0.6s/step, 0 output tokens)**:
+   - **L1 Pure-Text (~85% of steps, ZERO image upload, ~100ms)**: Matches `locate_and_click` / `locate_and_fill` against `RapidOCR` `[#ID]` text & coordinates in pure text, and locally auto-heals transient loading states or popup overlays!
+   - **L2 On-Demand `15x15` Visual Grid (~15% fallback, ~280ms)**: Automatically escalates unlabeled icons (`×`, `+`), toggle switches, and blank input boxes (where OCR only sees an outside label) to a 2-pass `15x15` (`A1..O15`) visual grid with `~5–8 px` sub-cell precision.
 3. **`HumanMoveMouse` Physical X11 Actuation**: `PCA + GMM` human trajectories, 2D Gaussian box landing, staggered `XTEST` key chords, and inertial wheel scrolling — **100% zero browser CDP / WebDriver traces**.
 
 ---
@@ -22,8 +24,9 @@ description: >-
 
 > [!IMPORTANT]
 > 1. **Do NOT Read All 21 MCP Schema Files Up Front!** Almost every workflow needs only **`list_windows.json`** and **`run_smart_flow.json`** (plus `click_element.json` or `jev_autopilot.json` if called standalone). All `run_smart_flow` step schemas are documented right below in Section 4!
-> 2. **Delegate Heavy Multi-Platform Publishing to a Clean `self` Subagent**: If the current conversation already has large context (e.g. `>80k` tokens after writing/rendering video code) and the user asks to publish across multiple platforms, launch **`invoke_subagent(TypeName="self", Role="Multi-Platform Publisher", ...)`** with the staged file paths, exact per-platform title/tags/settings from `publish.md`, Chrome window hint, and target schedule times. A clean `~20k`-token subagent thinks in `3–5s/turn` instead of `25–60s/turn` and never hits `500k`-token auto-compaction!
-> 3. **Never Poll Uploads or Time Wheels Across LLM Turns**:
+> 2. **Batch Multi-Step Semantic Playbooks in ONE `run_smart_flow` Call (Stop Single-Step `extract_screen_map` Ping-Pong!)**: Because `locate_and_click` and `locate_and_fill` now run `RapidOCR` + L1 pure-text `gemini-decision-2` (~100ms, 0 image upload) + local auto-healing automatically, **do NOT call `extract_screen_map` before every single click**! Chain 6–12 semantic steps (`locate_and_click` -> `locate_and_click(..., then_select_file=...)` -> `wait_until_text` -> `locate_and_fill`) into ONE `run_smart_flow(screenshot_after=false)` call!
+> 3. **Delegate Heavy Multi-Platform Publishing to a Clean `self` Subagent**: If the current conversation already has large context (e.g. `>80k` tokens after writing/rendering video code) and the user asks to publish across multiple platforms, launch **`invoke_subagent(TypeName="self", Role="Multi-Platform Publisher", ...)`** with the staged file paths, exact per-platform title/tags/settings from `publish.md`, Chrome window hint, and target schedule times. A clean `~20k`-token subagent thinks in `3–5s/turn` instead of `25–60s/turn` and never hits `500k`-token auto-compaction!
+> 4. **Never Poll Uploads or Time Wheels Across LLM Turns**:
 >    - Waiting for video upload/transcode -> use **`{"action": "wait_until_text", "any_of": ["重新上传", "上传完成", "更换视频"], "timeout_ms": 45000}`** locally!
 >    - Scrolling to bottom settings or time-picker hour/minute wheels -> use **`{"action": "scroll_to_text", "text": "18", "exact": true, "x": 1500, "y": 1320, "then_click": true}`** locally!
 

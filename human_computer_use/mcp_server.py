@@ -1,4 +1,4 @@
-"""MCP Server definition and tool registrations with full telemetry & TypeSafe JEV closed-loop."""
+"""MCP Server definition and tool registrations with full telemetry & Gemini Decision 2 closed-loop."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from mcp.types import ImageContent, TextContent
 from . import __version__
 from .batch import execute_batch_steps
 from .concurrency import display_lock, get_other_claimed_windows, get_pinned_window
-from .config import SETTINGS, resolve_typesafe_api_key
+from .config import SETTINGS, resolve_gemini_api_key
 from .desktop_ops import (
     activate_window_impl,
     add_hashtags_impl,
@@ -29,7 +29,7 @@ from .desktop_ops import (
     type_text_impl,
 )
 from .human_kinematics import aim_settle_delay_s, jitter_target_point
-from .jev_client import JEV_CLIENT, capture_native_pil
+from .decision_client import DECISION_CLIENT, capture_native_pil
 from .logger import TELEMETRY, read_action_records, summarize_action_records
 from .screen_dom import extract_screen_dom, format_screen_map_payload, prewarm_screen_dom
 from .smart_flow import actuate_screen_element, execute_autonomous_goal_loop, execute_smart_flow
@@ -57,21 +57,21 @@ from .x11_driver import (
 T = TypeVar("T")
 
 SERVER_INSTRUCTIONS = (
-    f"High-speed Linux X11 desktop automation powered by Local ONNX Screen DOM + TypeSafe JEV + HumanMoveMouse (v{__version__}). "
-    "SPEED BEST PRACTICES (CRITICAL — AVOID SLOW SCREENSHOT LOOPS): "
-    "1) PURE-TEXT SCREEN DOM (`get_screen_map` + `click_element`, ~0.5s, ZERO IMAGE TOKENS): "
-    "Whenever reading creator analytics tables or clicking labeled UI menus/tabs/buttons, call `get_screen_map()` "
-    "instead of `screenshot()`. It extracts all screen text, table rows, and `[#ID]` coordinates locally via ONNX RapidOCR "
-    "(~0.5s) so you can read metrics immediately or call `click_element(id)` (`screenshot_after=False`) with zero pixel-guessing "
-    "and zero 60s LLM image-thinking waits! "
+    f"High-speed Linux X11 desktop automation powered by Local ONNX Screen DOM + Gemini Decision 2 + HumanMoveMouse (v{__version__}). "
+    "SPEED BEST PRACTICES (CRITICAL — AVOID 35s/STEP LLM ROUND-TRIPS): "
+    "1) ONE-CALL MULTI-STEP SEMANTIC PLAYBOOKS (`run_smart_flow`, ~0.6s/step, ZERO IMAGE UPLOAD IN L1): "
+    "Instead of playing single-step `get_screen_map -> think -> click_element` ping-pong across 10 LLM turns, "
+    "batch 6-12 semantic steps (`locate_and_click`, `locate_and_fill`, `locate_and_hover`, `wait_until_text`, "
+    "`scroll_to_text`) into ONE `run_smart_flow(screenshot_after=False)` call! `locate_and_click`/`locate_and_fill` "
+    "automatically run local ONNX RapidOCR + L1 pure-text `gemini-decision-2` (~100ms, ZERO image bytes uploaded!), "
+    "auto-escalate unlabeled icons/blank inputs to L2 15x15 two-pass visual grid grounding, and auto-heal transient "
+    "loading spinners or popup overlays locally without bouncing back to the main LLM! "
     "2) HYBRID AUTONOMOUS NAVIGATION (`jev_autopilot`): For unfamiliar multi-step navigation or data export, call "
-    "`jev_autopilot(goal=..., screenshot_after=False)`. Hybrid Screen DOM + TypeSafe JEV (`jev-1.14.0` `choice + box`) "
-    "autonomously clicks menus/sub-tabs/export buttons at ~0.8s/step locally, auto-confirms OS GTK `保存(S)` dialogs "
-    "(returning `downloaded_files` in `~/下载`), and returns the final `screen_map_rows` text table! "
-    "3) ZERO-ROUND-TRIP SEMANTIC PIPELINE (`run_smart_flow`): Batch multi-step creator uploads/forms, local OCR text waits "
-    "(`wait_until_text`), local wheel/time-drum scrolling (`scroll_to_text`), hover-triggered cover buttons (`hover_element` / "
-    "`locate_and_hover`), and site-aware single-space `#hashtags` (`site='channels'` auto-uses `space` confirm; `site='bilibili'` "
-    "`prefix_hash=False` enters Return-separated tag pills) into ONE `run_smart_flow(screenshot_after=False)` call! "
+    "`jev_autopilot(goal=..., screenshot_after=False)`. Hybrid RapidOCR + `gemini-decision-2` (L1 pure-text DOM choice "
+    "+ L2 15x15 grid fallback) autonomously clicks menus/sub-tabs/export buttons locally, auto-confirms OS GTK `保存(S)` "
+    "dialogs (returning `downloaded_files` in `~/下载`), and returns the final `screen_map_rows` text table! "
+    "3) INTERACTIVE PURE-TEXT SCREEN DOM (`get_screen_map` + `click_element`, ~0.5s, ZERO IMAGE TOKENS): "
+    "Whenever reading creator analytics tables directly, call `get_screen_map()` instead of `screenshot()`. "
     "4) PARALLEL TABS, MULTI-PROFILE & 1-SECOND FILE PICKER: Use `open_chrome_tabs` (pass `profile='<name or directory>'` "
     "such as `profile='A学长'` or `profile='Default'` to target a specific Chrome profile without cross-account mistakes, or pass `window_id`) "
     "and ALWAYS use `select_file_dialog` (`Ctrl+L` path paste) instead of browsing GTK folders visually. "
@@ -88,7 +88,7 @@ SERVER_INSTRUCTIONS = (
 mcp = MCPServer(
     name="human-computer-use",
     version=__version__,
-    description="High-speed human-trajectory Linux X11 Computer Use MCP server with TypeSafe JEV vision",
+    description="High-speed human-trajectory Linux X11 Computer Use MCP server with Gemini Decision 2",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -136,12 +136,15 @@ def collect_environment_diagnostics(log_tail_limit: int = 200) -> dict[str, Any]
     except Exception as exc:
         x11_info.update({"connected": False, "error": str(exc)})
 
-    api_key = resolve_typesafe_api_key(SETTINGS.project_root / ".env")
-    jev_info = {
+    api_key = resolve_gemini_api_key(SETTINGS.project_root / ".env")
+    decision_info = {
+        "provider": "google_gemini_decisions",
         "api_key_configured": bool(api_key),
         "api_key_preview": f"{api_key[:6]}...{api_key[-4:]}" if len(api_key) >= 12 else ("set" if api_key else "unset"),
-        "base_url": SETTINGS.typesafe_base_url,
-        "model": SETTINGS.typesafe_model,
+        "base_url": SETTINGS.gemini_base_url,
+        "model": SETTINGS.gemini_decision_model,
+        "l1_min_confidence": SETTINGS.decision_l1_min_confidence,
+        "l2_grid_size": f"{SETTINGS.decision_grid_size}x{SETTINGS.decision_grid_size}",
         "env_file": str(SETTINGS.project_root / ".env"),
         "site_memory_path": str(SETTINGS.site_memory_path),
     }
@@ -151,7 +154,8 @@ def collect_environment_diagnostics(log_tail_limit: int = 200) -> dict[str, Any]
         "version": __version__,
         "session_id": TELEMETRY.session_id,
         "x11": x11_info,
-        "jev": jev_info,
+        "gemini_decision": decision_info,
+        "jev": decision_info,
         "binaries": binaries,
         "logs": {
             "log_dir": str(SETTINGS.log_dir),
@@ -872,7 +876,7 @@ def jev_inspect(
 
     def _run(_seq: int) -> tuple[str, dict[str, Any]]:
         frame = capture_native_pil()
-        res = JEV_CLIENT.inspect_desktop_frame(
+        res = DECISION_CLIENT.inspect_desktop_frame(
             frame,
             targets=targets,
             checks=checks,
@@ -882,6 +886,8 @@ def jev_inspect(
         return json.dumps(res, ensure_ascii=False), {
             "ok": True,
             "jev_latency_ms": res["jev_latency_ms"],
+            "l1_text_calls": res.get("l1_text_calls", 0),
+            "l2_vision_calls": res.get("l2_vision_calls", 0),
             "target_count": len(res["targets"]),
             "safety_blocked": res["safety"]["blocked"],
         }
@@ -1075,13 +1081,14 @@ def run_stdio_server() -> None:
     """Initialize trajectory model, pre-warm ONNX Screen DOM in background, and start MCP stdio loop."""
     prewarm_controller()
     prewarm_screen_dom(background=True)
-    has_jev = bool(resolve_typesafe_api_key(SETTINGS.project_root / ".env"))
+    has_key = bool(resolve_gemini_api_key(SETTINGS.project_root / ".env"))
     TELEMETRY.info(
-        "Starting human-computer-use MCP server v%s (pid=%d, DISPLAY=%s, jev_key=%s, log_dir=%s)",
+        "Starting human-computer-use MCP server v%s (pid=%d, DISPLAY=%s, gemini_key=%s, model=%s, log_dir=%s)",
         __version__,
         os.getpid(),
         os.environ.get("DISPLAY") or "<unset>",
-        "configured" if has_jev else "unset",
+        "configured" if has_key else "unset",
+        SETTINGS.gemini_decision_model,
         SETTINGS.log_dir,
     )
     mcp.run(transport="stdio")

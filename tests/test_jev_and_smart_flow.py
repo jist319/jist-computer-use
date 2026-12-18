@@ -1,4 +1,4 @@
-"""Unit tests for TypeSafe JEV image preparation, multipart client, zoom refinement, and smart_flow."""
+"""Unit tests for Gemini Decision 2 (L1 pure-text DOM, L2 15x15 visual grid, auto-heal, and smart_flow)."""
 
 from __future__ import annotations
 
@@ -9,19 +9,22 @@ from typing import Any
 import httpx2
 from PIL import Image as PILImage
 
-from human_computer_use import smart_flow
+from human_computer_use import screen_dom, smart_flow
 from human_computer_use.config import Settings
-from human_computer_use.jev_client import (
-    JevClient,
+from human_computer_use.decision_client import (
+    GeminiDecisionClient,
     SiteMemoryStore,
+    build_grid_criteria,
     map_normalized_box_to_pixels,
     prepare_pil_for_jev,
+    render_numbered_grid_jpeg,
+    resolve_grid_choice_to_region,
 )
 from human_computer_use.logger import TelemetryLogger
 
 
 def _make_test_settings(tmp_path: Path) -> Settings:
-    (tmp_path / ".env").write_text("TYPESAFE_API_KEY=ts_test_dummy_key_12345\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("GEMINI_API_KEY=AIzaSy_test_dummy_key_12345\n", encoding="utf-8")
     return Settings(
         project_root=tmp_path,
         log_dir=tmp_path / "logs",
@@ -34,23 +37,38 @@ def _make_test_settings(tmp_path: Path) -> Settings:
         max_error_screenshots=5,
         default_speed_factor=2.6,
         default_jitter=0.3,
-        typesafe_base_url="https://api.typesafe.ai",
-        typesafe_model="jev-1.14.0",
-        jev_min_visible_prob=0.55,
-        jev_min_box_confidence=0.60,
-        jev_refine_below_confidence=0.78,
-        jev_safety_halt_prob=0.72,
-        jev_timeout_sec=5.0,
+        gemini_base_url="https://generativelanguage.googleapis.com",
+        gemini_decision_model="gemini-decision-2",
+        decision_l1_min_confidence=0.72,
+        decision_min_visible_prob=0.55,
+        decision_min_confidence=0.58,
+        decision_grid_size=15,
+        decision_refine_pass2=True,
+        decision_safety_halt_prob=0.72,
+        decision_timeout_sec=5.0,
+        smart_step_auto_heal_retries=2,
     )
 
 
-def test_prepare_pil_enforces_280_to_1568_limits_and_maps_coordinates() -> None:
-    # 1) Large 2560x1600 desktop downscales so longest side == 1568 (1568x980)
+def _make_fake_snap(items: list[dict[str, Any]]) -> screen_dom.ScreenMapSnapshot:
+    els, rows_txt = screen_dom.group_elements_into_rows(items)
+    return screen_dom.ScreenMapSnapshot(
+        snapshot_id="dom-test",
+        created_mono=1.0,
+        desktop_width=2560,
+        desktop_height=1600,
+        ocr_ms=12,
+        elements=els,
+        rows_text=rows_txt,
+    )
+
+
+def test_prepare_pil_and_15x15_grid_subcell_centroid_mapping() -> None:
+    # 1) Legacy prepare_pil_for_jev + normalized box mapping remain intact
     big = PILImage.new("RGB", (2560, 1600), (80, 120, 160))
     prep_big = prepare_pil_for_jev(big)
     assert prep_big.sent_width == 1568
     assert prep_big.sent_height == 980
-    assert prep_big.active_width == 1568
 
     mapped_big = map_normalized_box_to_pixels(
         {"left": 0.25, "top": 0.50, "right": 0.75, "bottom": 0.60},
@@ -64,132 +82,238 @@ def test_prepare_pil_enforces_280_to_1568_limits_and_maps_coordinates() -> None:
     )
     assert mapped_big["center"] == {"x": 1280, "y": 880}
 
-    # 2) Tiny 140x100 crop pads to 280x280 and undoes padding accurately
-    tiny = PILImage.new("RGB", (140, 100), (200, 100, 50))
-    prep_tiny = prepare_pil_for_jev(tiny)
-    assert prep_tiny.sent_width == 280
-    assert prep_tiny.sent_height == 280
-    assert prep_tiny.active_width == 140
-    assert prep_tiny.active_height == 100
+    # 2) 15x15 visual grid criteria stays strictly within Gemini Decision 2's 255-option cap
+    crit = build_grid_criteria(15, include_not_visible=True)
+    assert len(crit) == 226
+    assert "A1" in crit and "O15" in crit and "__not_visible__" in crit
 
-    # A box spanning the active 140x100 area occupies [0..0.5] x [0..100/280] in the 280x280 padded image
-    mapped_tiny = map_normalized_box_to_pixels(
-        {"left": 0.0, "top": 0.0, "right": 0.5, "bottom": 100 / 280},
-        prep_tiny,
-        origin_x=1000,
-        origin_y=500,
-        region_w=140,
-        region_h=100,
+    jpeg_bytes, gw, gh = render_numbered_grid_jpeg(big, grid_size=15, target_width=1280)
+    assert gw == 1280 and gh == 800
+    assert len(jpeg_bytes) > 2000
+
+    # 3) Sub-cell 3x3 probability-weighted centroid interpolation when button straddles H8 & H9
+    # Row H = index 7 (center_r = 7.5 -> y = 800); Col 8 (idx 7) & Col 9 (idx 8) equal prob -> center_c = 8.0 -> x = 1365
+    boundary = resolve_grid_choice_to_region(
+        "H8",
+        {"H8": 0.46, "H9": 0.44},
+        0.46,
+        grid_size=15,
+        origin_x=0,
+        origin_y=0,
+        region_w=2560,
+        region_h=1600,
         desktop_w=2560,
         desktop_h=1600,
     )
-    assert mapped_tiny["center"] == {"x": 1070, "y": 550}
+    assert boundary is not None
+    # Neighborhood mass rescues split-cell confidence (0.46 + 0.44 = 0.90)
+    assert boundary["confidence"] == 0.90
+    assert 1358 <= boundary["center"]["x"] <= 1372
+    assert 795 <= boundary["center"]["y"] <= 805
 
 
-def test_jev_client_multipart_and_auto_zoom_refinement(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
-    monkeypatch.delenv("HCU_TYPESAFE_API_KEY", raising=False)
+def test_l1_pure_text_zero_image_upload_and_l2_grid_escalation_for_blank_input(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("HCU_GEMINI_API_KEY", raising=False)
     settings = _make_test_settings(tmp_path)
     tlog = TelemetryLogger(settings)
-    calls: list[dict[str, Any]] = []
+
+    snap = _make_fake_snap(
+        [
+            {"text": "上传笔记本", "box": {"left": 400, "top": 300, "right": 560, "bottom": 344}},
+            # Static external label to the LEFT of a blank input box (blank box itself is at x=620..1100)
+            {"text": "标题：", "box": {"left": 500, "top": 480, "right": 580, "bottom": 520}},
+        ]
+    )
+    monkeypatch.setattr("human_computer_use.screen_dom.extract_screen_dom", lambda frame=None, **kw: snap)
+
+    recorded_requests: list[dict[str, Any]] = []
 
     def _mock_handler(request: httpx2.Request) -> httpx2.Response:
-        assert request.headers.get("Authorization") == "Bearer ts_test_dummy_key_12345"
-        assert request.headers.get("TypeSafe-Danger-Zone-Images") == "true"
-        raw_body = request.read().decode("utf-8", errors="ignore")
-        calls.append({"len": len(raw_body), "has_zoom": "zoom_box" in raw_body})
+        assert request.headers.get("x-goog-api-key") == "AIzaSy_test_dummy_key_12345"
+        assert request.url.path.endswith("/v1beta/decisions")
+        body = json.loads(request.read().decode("utf-8"))
+        has_img = isinstance(body["input"], list) and any(
+            isinstance(p, dict) and p.get("type") == "image" for p in body["input"]
+        )
+        recorded_requests.append({"has_img": has_img, "questions": list(body["questions"].keys()), "body": body})
 
-        if "zoom_box" not in raw_body:
-            # Pass 1: visible_prob=0.95, moderate confidence=0.64 (< 0.78 -> triggers zoom crop!)
+        # Case 1: L1 pure-text request
+        if not has_img:
+            instr = body["questions"]["t0_pick"]["instructions"]
+            if "`上传笔记本`" in instr:
+                return httpx2.Response(
+                    200,
+                    json={
+                        "answers": {
+                            "__safety_text": {"type": "noul", "noul": 0.01, "confidence": 0.99},
+                            "__ui_state": {
+                                "type": "choice",
+                                "choice": "ready",
+                                "confidence": 0.96,
+                                "probabilities": {"ready": 0.96, "loading": 0.02, "popup_obstructing": 0.02},
+                            },
+                            "__popup_pick": {
+                                "type": "choice",
+                                "choice": "__need_vision__",
+                                "confidence": 0.95,
+                                "probabilities": {"__need_vision__": 0.95},
+                            },
+                            "t0_pick": {
+                                "type": "choice",
+                                "choice": "el_1",
+                                "confidence": 0.95,
+                                "probabilities": {"el_1": 0.95, "__need_vision__": 0.05},
+                            },
+                        },
+                        "usage": {"total_input_tokens": 1150, "total_output_tokens": 0, "total_tokens": 1150},
+                    },
+                )
+            # Blank input box `fill`: L1 sees only external label "标题：" and escalates via __need_vision__!
+            assert "editable input box" in instr
             return httpx2.Response(
                 200,
                 json={
-                    "model": "jev-1.14.0",
-                    "usage": {"input_tokens": 520, "output_tokens": 30},
                     "answers": {
-                        "t0_vis": {"type": "noul", "noul": 0.96},
-                        "t0_box": {
-                            "type": "box",
-                            "box": {"left": 0.40, "top": 0.30, "right": 0.60, "bottom": 0.40},
-                            "confidence": 0.64,
+                        "__safety_text": {"type": "noul", "noul": 0.01, "confidence": 0.99},
+                        "__ui_state": {
+                            "type": "choice",
+                            "choice": "ready",
+                            "confidence": 0.95,
+                            "probabilities": {"ready": 0.95},
                         },
-                        "__safety_wall": {"type": "noul", "noul": 0.01},
+                        "__popup_pick": {
+                            "type": "choice",
+                            "choice": "__need_vision__",
+                            "confidence": 0.95,
+                            "probabilities": {"__need_vision__": 0.95},
+                        },
+                        "t0_pick": {
+                            "type": "choice",
+                            "choice": "__need_vision__",
+                            "confidence": 0.92,
+                            "probabilities": {"__need_vision__": 0.92, "el_2": 0.08},
+                        },
                     },
+                    "usage": {"total_input_tokens": 1180, "total_output_tokens": 0, "total_tokens": 1180},
                 },
             )
-        # Pass 2: high-confidence refined box inside crop
+
+        # Case 2: L2 15x15 visual grid Pass-1 (coarse cell E5 -> x~768, y~480)
+        if "t0_cell" in body["questions"]:
+            return httpx2.Response(
+                200,
+                json={
+                    "answers": {
+                        "__safety_wall": {"type": "noul", "noul": 0.01, "confidence": 0.99},
+                        "t0_vis": {"type": "noul", "noul": 0.97, "confidence": 0.97},
+                        "t0_cell": {
+                            "type": "choice",
+                            "choice": "E5",
+                            "confidence": 0.88,
+                            "probabilities": {"E5": 0.88, "__not_visible__": 0.01},
+                        },
+                    },
+                    "usage": {"total_input_tokens": 2100, "total_output_tokens": 0, "total_tokens": 2100},
+                },
+            )
+
+        # Case 3: L2 15x15 visual grid Pass-2 (fine cell H8 dead-center of crop)
         return httpx2.Response(
             200,
             json={
-                "model": "jev-1.14.0",
-                "usage": {"input_tokens": 310, "output_tokens": 18},
                 "answers": {
-                    "zoom_box": {
-                        "type": "box",
-                        "box": {"left": 0.45, "top": 0.45, "right": 0.55, "bottom": 0.55},
-                        "confidence": 0.93,
+                    "fine_cell": {
+                        "type": "choice",
+                        "choice": "H8",
+                        "confidence": 0.94,
+                        "probabilities": {"H8": 0.94},
                     }
                 },
+                "usage": {"total_input_tokens": 1950, "total_output_tokens": 0, "total_tokens": 1950},
             },
         )
 
-    transport = httpx2.MockTransport(_mock_handler)
-    client = JevClient(
+    client = GeminiDecisionClient(
         settings=settings,
         telemetry=tlog,
-        http_client=httpx2.Client(transport=transport),
+        http_client=httpx2.Client(transport=httpx2.MockTransport(_mock_handler)),
     )
 
-    frame = PILImage.new("RGB", (2560, 1600), (40, 40, 40))
-    res = client.inspect_desktop_frame(
+    frame = PILImage.new("RGB", (2560, 1600), (245, 245, 245))
+
+    # A) Labeled menu item resolves in 1 pure-text L1 request with ZERO image upload!
+    res_l1 = client.inspect_desktop_frame(
         frame,
-        targets=[{"id": "upload_btn", "description": "上传视频按钮"}],
+        targets=[{"id": "t0", "description": "上传笔记本", "action_kind": "click"}],
     )
+    assert len(recorded_requests) == 1
+    assert recorded_requests[0]["has_img"] is False
+    assert res_l1["sent_image_size"]["bytes"] == 0
+    assert res_l1["l1_text_calls"] == 1 and res_l1["l2_vision_calls"] == 0
+    t_l1 = res_l1["targets"]["t0"]
+    assert t_l1["tier"] == "L1_text"
+    assert t_l1["matched_element_id"] == 1
+    assert t_l1["center"] == {"x": 480, "y": 322}
 
-    assert len(calls) == 2
-    assert calls[0]["has_zoom"] is False
-    assert calls[1]["has_zoom"] is True
-    t_info = res["targets"]["upload_btn"]
-    assert t_info["actionable"] is True
-    assert t_info["refined_zoom"] is True
-    assert t_info["confidence"] == 0.93
+    # B) Blank input box with only external label "标题：" escalates from L1 -> L2 2-pass grid!
+    recorded_requests.clear()
+    res_l2 = client.inspect_desktop_frame(
+        frame,
+        targets=[{"id": "t0", "description": "标题输入框", "action_kind": "fill"}],
+    )
+    assert [r["has_img"] for r in recorded_requests] == [False, True, True]
+    assert res_l2["l1_text_calls"] == 1 and res_l2["l2_vision_calls"] == 2
+    t_l2 = res_l2["targets"]["t0"]
+    assert t_l2["tier"] == "L2_grid_2pass"
+    assert t_l2["actionable"] is True
+    assert t_l2["refined_zoom"] is True
+    # Click lands inside the blank input area (~768, ~480), NOT on the static label "标题：" (500..580)
+    assert t_l2["center"]["x"] > 650
 
 
-def test_smart_flow_batches_same_screen_fields_and_saves_site_memory(
+def test_smart_flow_batches_same_screen_fields_in_l1_zero_image_and_saves_site_memory(
     tmp_path: Path, monkeypatch
 ) -> None:
     settings = _make_test_settings(tmp_path)
     tlog = TelemetryLogger(settings)
     mem = SiteMemoryStore(settings.site_memory_path)
+
+    snap = _make_fake_snap(
+        [
+            {"text": "填写标题会有更多赞哦", "box": {"left": 520, "top": 320, "right": 1120, "bottom": 366}},
+            {"text": "添加正文描述", "box": {"left": 520, "top": 430, "right": 1220, "bottom": 560}},
+        ]
+    )
+    monkeypatch.setattr("human_computer_use.screen_dom.extract_screen_dom", lambda frame=None, **kw: snap)
+
     api_calls = 0
 
     def _mock_handler(request: httpx2.Request) -> httpx2.Response:
         nonlocal api_calls
         api_calls += 1
+        body = json.loads(request.read().decode("utf-8"))
+        # Verify BOTH form fields are resolved in ONE pure-text L1 request (0 image upload!)
+        assert isinstance(body["input"], str)
+        assert "t0_pick" in body["questions"] and "t1_pick" in body["questions"]
         return httpx2.Response(
             200,
             json={
-                "model": "jev-1.14.0",
-                "usage": {"input_tokens": 600, "output_tokens": 40},
                 "answers": {
-                    "t0_vis": {"type": "noul", "noul": 0.98},
-                    "t0_box": {
-                        "type": "box",
-                        "box": {"left": 0.20, "top": 0.20, "right": 0.50, "bottom": 0.25},
-                        "confidence": 0.91,
-                    },
-                    "t1_vis": {"type": "noul", "noul": 0.97},
-                    "t1_box": {
-                        "type": "box",
-                        "box": {"left": 0.20, "top": 0.30, "right": 0.60, "bottom": 0.45},
-                        "confidence": 0.89,
-                    },
-                    "__safety_wall": {"type": "noul", "noul": 0.02},
+                    "__safety_text": {"type": "noul", "noul": 0.01, "confidence": 0.99},
+                    "__ui_state": {"type": "choice", "choice": "ready", "confidence": 0.97, "probabilities": {"ready": 0.97}},
+                    "__popup_pick": {"type": "choice", "choice": "__need_vision__", "confidence": 0.95, "probabilities": {"__need_vision__": 0.95}},
+                    "t0_pick": {"type": "choice", "choice": "el_1", "confidence": 0.94, "probabilities": {"el_1": 0.94}},
+                    "t1_pick": {"type": "choice", "choice": "el_2", "confidence": 0.93, "probabilities": {"el_2": 0.93}},
                 },
+                "usage": {"total_input_tokens": 1320, "total_output_tokens": 0, "total_tokens": 1320},
             },
         )
 
-    jev = JevClient(
+    client = GeminiDecisionClient(
         settings=settings,
         telemetry=tlog,
         http_client=httpx2.Client(transport=httpx2.MockTransport(_mock_handler)),
@@ -242,7 +366,7 @@ def test_smart_flow_batches_same_screen_fields_and_saves_site_memory(
     res = smart_flow.execute_smart_flow(
         steps,
         site="xiaohongshu",
-        jev_client=jev,
+        jev_client=client,
         site_memory=mem,
         telemetry=tlog,
         frame_provider=lambda: PILImage.new("RGB", (2560, 1600), (255, 255, 255)),
@@ -250,7 +374,6 @@ def test_smart_flow_batches_same_screen_fields_and_saves_site_memory(
 
     assert res["ok"] is True
     assert res["completed_steps"] == 2
-    # Both form fields were located in ONE single JEV screenshot request!
     assert api_calls == 1
     assert len(clicked_coords) == 2
     assert typed_payloads == ["Debian Linux 拟人自动化测试", "全程零 CDP 物理轨迹演示"]
@@ -258,7 +381,104 @@ def test_smart_flow_batches_same_screen_fields_and_saves_site_memory(
     assert mem.lookup("xiaohongshu", "title_input", 2560, 1600) is not None
 
 
-def test_smart_flow_guards_final_publish_and_captcha_walls(tmp_path: Path) -> None:
+def test_smart_flow_local_auto_healing_dismisses_popup_and_waits_loading(
+    tmp_path: Path, monkeypatch
+) -> None:
+    settings = _make_test_settings(tmp_path)
+    tlog = TelemetryLogger(settings)
+    monkeypatch.setattr(smart_flow.time, "sleep", lambda _s: None)
+
+    popup_snap = _make_fake_snap(
+        [
+            {"text": "新功能上线公告", "box": {"left": 900, "top": 500, "right": 1400, "bottom": 550}},
+            {"text": "我知道了", "box": {"left": 1180, "top": 780, "right": 1320, "bottom": 824}},
+        ]
+    )
+    ready_snap = _make_fake_snap(
+        [
+            {"text": "导出数据", "box": {"left": 2100, "top": 260, "right": 2240, "bottom": 304}},
+        ]
+    )
+    snaps = [popup_snap, ready_snap]
+    monkeypatch.setattr(
+        "human_computer_use.screen_dom.extract_screen_dom",
+        lambda frame=None, **kw: snaps.pop(0) if len(snaps) > 1 else snaps[0],
+    )
+
+    attempt = 0
+
+    def _heal_handler(req: httpx2.Request) -> httpx2.Response:
+        nonlocal attempt
+        attempt += 1
+        if attempt == 1:
+            return httpx2.Response(
+                200,
+                json={
+                    "answers": {
+                        "__safety_text": {"type": "noul", "noul": 0.01, "confidence": 0.99},
+                        "__ui_state": {
+                            "type": "choice",
+                            "choice": "popup_obstructing",
+                            "confidence": 0.94,
+                            "probabilities": {"popup_obstructing": 0.94},
+                        },
+                        "__popup_pick": {
+                            "type": "choice",
+                            "choice": "el_2",
+                            "confidence": 0.96,
+                            "probabilities": {"el_2": 0.96},
+                        },
+                        "t0_pick": {
+                            "type": "choice",
+                            "choice": "__not_present__",
+                            "confidence": 0.91,
+                            "probabilities": {"__not_present__": 0.91},
+                        },
+                    }
+                },
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "answers": {
+                    "__safety_text": {"type": "noul", "noul": 0.01, "confidence": 0.99},
+                    "__ui_state": {"type": "choice", "choice": "ready", "confidence": 0.98, "probabilities": {"ready": 0.98}},
+                    "__popup_pick": {"type": "choice", "choice": "__need_vision__", "confidence": 0.95, "probabilities": {"__need_vision__": 0.95}},
+                    "t0_pick": {"type": "choice", "choice": "el_1", "confidence": 0.96, "probabilities": {"el_1": 0.96}},
+                }
+            },
+        )
+
+    client = GeminiDecisionClient(
+        settings=settings,
+        telemetry=tlog,
+        http_client=httpx2.Client(transport=httpx2.MockTransport(_heal_handler)),
+    )
+    clicks: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        smart_flow,
+        "xlib_glide",
+        lambda x, y, speed_factor=2.6: (
+            clicks.append((x, y)) or {"from": {"x": 100, "y": 100}, "to": {"x": x, "y": y}, "duration_ms": 8}
+        ),
+    )
+    monkeypatch.setattr(smart_flow, "xlib_button_click", lambda button="left", clicks=1: None)
+
+    res = smart_flow.execute_smart_flow(
+        [{"action": "locate_and_click", "target": "导出数据按钮"}],
+        jev_client=client,
+        telemetry=tlog,
+        frame_provider=lambda: PILImage.new("RGB", (2560, 1600)),
+    )
+    assert res["ok"] is True
+    assert res["results"][0]["auto_healed"] == ["dismissed_popup:我知道了"]
+    # First click dismissed "我知道了" (~1250, 802), second click hit "导出数据" (~2170, 282)
+    assert len(clicks) == 2
+    assert 1180 <= clicks[0][0] <= 1320
+    assert 2100 <= clicks[1][0] <= 2240
+
+
+def test_smart_flow_guards_final_publish_and_captcha_walls(tmp_path: Path, monkeypatch) -> None:
     settings = _make_test_settings(tmp_path)
     tlog = TelemetryLogger(settings)
 
@@ -272,32 +492,33 @@ def test_smart_flow_guards_final_publish_and_captcha_walls(tmp_path: Path) -> No
     assert pub_res["ok"] is False
     assert pub_res["halted_reason"] == "final_submit_guarded"
 
-    # 2) CAPTCHA / slider wall detected by JEV immediately halts with 0 clicks
+    # 2) CAPTCHA / slider wall detected in L1 text immediately halts with 0 clicks
+    snap = _make_fake_snap(
+        [{"text": "请拖动滑块完成拼图", "box": {"left": 900, "top": 600, "right": 1400, "bottom": 650}}]
+    )
+    monkeypatch.setattr("human_computer_use.screen_dom.extract_screen_dom", lambda frame=None, **kw: snap)
+
     def _captcha_handler(_req: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(
             200,
             json={
-                "model": "jev-1.14.0",
                 "answers": {
-                    "t0_vis": {"type": "noul", "noul": 0.50},
-                    "t0_box": {
-                        "type": "box",
-                        "box": {"left": 0.1, "top": 0.1, "right": 0.2, "bottom": 0.2},
-                        "confidence": 0.50,
-                    },
-                    "__safety_wall": {"type": "noul", "noul": 0.94},
+                    "__safety_text": {"type": "noul", "noul": 0.97, "confidence": 0.97},
+                    "__ui_state": {"type": "choice", "choice": "ready", "confidence": 0.90, "probabilities": {"ready": 0.90}},
+                    "__popup_pick": {"type": "choice", "choice": "__need_vision__", "confidence": 0.9, "probabilities": {"__need_vision__": 0.9}},
+                    "t0_pick": {"type": "choice", "choice": "__need_vision__", "confidence": 0.8, "probabilities": {"__need_vision__": 0.8}},
                 },
             },
         )
 
-    jev_cap = JevClient(
+    cap_client = GeminiDecisionClient(
         settings=settings,
         telemetry=tlog,
         http_client=httpx2.Client(transport=httpx2.MockTransport(_captcha_handler)),
     )
     cap_res = smart_flow.execute_smart_flow(
         [{"action": "locate_and_click", "target": "上传视频按钮"}],
-        jev_client=jev_cap,
+        jev_client=cap_client,
         telemetry=tlog,
         frame_provider=lambda: PILImage.new("RGB", (2560, 1600)),
     )
@@ -310,92 +531,60 @@ def test_autonomous_goal_loop_navigates_multiple_steps_without_llm_roundtrip(
 ) -> None:
     settings = _make_test_settings(tmp_path)
     tlog = TelemetryLogger(settings)
+
+    snap = _make_fake_snap(
+        [
+            {"text": "内容分析", "box": {"left": 60, "top": 420, "right": 180, "bottom": 462}},
+            {"text": "作品明细列表", "box": {"left": 420, "top": 210, "right": 620, "bottom": 250}},
+        ]
+    )
+    monkeypatch.setattr("human_computer_use.screen_dom.extract_screen_dom", lambda frame=None, **kw: snap)
+    monkeypatch.setattr(smart_flow, "extract_screen_dom", lambda frame=None, **kw: snap)
+
     step_counter = 0
 
     def _autopilot_handler(req: httpx2.Request) -> httpx2.Response:
         nonlocal step_counter
-        raw = req.read().decode("utf-8", errors="ignore")
-        if '"decision"' not in raw:
-            # Step 0 optional locate_and_click: element absent
+        body = json.loads(req.read().decode("utf-8"))
+        # Optional step 0 locate_and_click: absent in L1 pure text
+        if "t0_pick" in body["questions"]:
             return httpx2.Response(
                 200,
                 json={
-                    "model": "jev-1.14.0",
                     "answers": {
-                        "t0_vis": {"type": "noul", "noul": 0.02},
-                        "t0_box": {
-                            "type": "box",
-                            "box": {"left": 0.1, "top": 0.1, "right": 0.2, "bottom": 0.2},
-                            "confidence": 0.1,
-                        },
-                        "__safety_wall": {"type": "noul", "noul": 0.01},
-                    },
+                        "__safety_text": {"type": "noul", "noul": 0.01, "confidence": 0.99},
+                        "__ui_state": {"type": "choice", "choice": "ready", "confidence": 0.95, "probabilities": {"ready": 0.95}},
+                        "__popup_pick": {"type": "choice", "choice": "__need_vision__", "confidence": 0.9, "probabilities": {"__need_vision__": 0.9}},
+                        "t0_pick": {"type": "choice", "choice": "__not_present__", "confidence": 0.96, "probabilities": {"__not_present__": 0.96}},
+                    }
                 },
             )
+
         step_counter += 1
+        assert isinstance(body["input"], str)  # Pure-text L1 autopilot (0 image upload!)
         if step_counter == 1:
-            # Sub-step 1: JEV chooses to click "内容分析" menu item
             return httpx2.Response(
                 200,
                 json={
-                    "model": "jev-1.14.0",
                     "answers": {
-                        "__safety_wall": {"type": "noul", "noul": 0.01},
-                        "decision": {
-                            "type": "choice",
-                            "choice": "click_next_ui",
-                            "confidence": 0.92,
-                        },
-                        "next_ui_box": {
-                            "type": "box",
-                            "box": {"left": 0.03, "top": 0.45, "right": 0.09, "bottom": 0.50},
-                            "confidence": 0.88,
-                        },
-                        "popup_close_box": {
-                            "type": "box",
-                            "box": {"left": 0.5, "top": 0.5, "right": 0.6, "bottom": 0.6},
-                            "confidence": 0.1,
-                        },
-                        "confirm_box": {
-                            "type": "box",
-                            "box": {"left": 0.5, "top": 0.5, "right": 0.6, "bottom": 0.6},
-                            "confidence": 0.1,
-                        },
-                    },
+                        "__safety_text": {"type": "noul", "noul": 0.01, "confidence": 0.99},
+                        "decision": {"type": "choice", "choice": "click_next_ui", "confidence": 0.94, "probabilities": {"click_next_ui": 0.94}},
+                        "dom_pick": {"type": "choice", "choice": "el_2", "confidence": 0.95, "probabilities": {"el_2": 0.95}},
+                    }
                 },
             )
-        # Sub-step 2: JEV sees data table is now open and declares goal_complete
         return httpx2.Response(
             200,
             json={
-                "model": "jev-1.14.0",
                 "answers": {
-                    "__safety_wall": {"type": "noul", "noul": 0.01},
-                    "decision": {
-                        "type": "choice",
-                        "choice": "goal_complete",
-                        "confidence": 0.98,
-                    },
-                    "next_ui_box": {
-                        "type": "box",
-                        "box": {"left": 0.1, "top": 0.1, "right": 0.2, "bottom": 0.2},
-                        "confidence": 0.2,
-                    },
-                    "popup_close_box": {
-                        "type": "box",
-                        "box": {"left": 0.1, "top": 0.1, "right": 0.2, "bottom": 0.2},
-                        "confidence": 0.1,
-                    },
-                    "confirm_box": {
-                        "type": "box",
-                        "box": {"left": 0.1, "top": 0.1, "right": 0.2, "bottom": 0.2},
-                        "confidence": 0.1,
-                    },
-                },
+                    "__safety_text": {"type": "noul", "noul": 0.01, "confidence": 0.99},
+                    "decision": {"type": "choice", "choice": "goal_complete", "confidence": 0.98, "probabilities": {"goal_complete": 0.98}},
+                    "dom_pick": {"type": "choice", "choice": "__need_vision__", "confidence": 0.90, "probabilities": {"__need_vision__": 0.90}},
+                }
             },
         )
 
-    jev = JevClient(
+    client = GeminiDecisionClient(
         settings=settings,
         telemetry=tlog,
         http_client=httpx2.Client(transport=httpx2.MockTransport(_autopilot_handler)),
@@ -423,7 +612,7 @@ def test_autonomous_goal_loop_navigates_multiple_steps_without_llm_roundtrip(
                 "settle_ms": 250,
             },
         ],
-        jev_client=jev,
+        jev_client=client,
         telemetry=tlog,
         frame_provider=lambda: PILImage.new("RGB", (2560, 1600)),
     )
@@ -433,6 +622,7 @@ def test_autonomous_goal_loop_navigates_multiple_steps_without_llm_roundtrip(
     assert flow_res["results"][0].get("optional_skipped") is True
     assert flow_res["results"][1]["status"] == "goal_complete"
     assert len(clicks) == 1
+    assert 60 <= clicks[0][0] <= 180
 
 
 def test_space_confirmed_hashtags_guarantee_strict_single_space_and_no_newlines(
@@ -442,7 +632,7 @@ def test_space_confirmed_hashtags_guarantee_strict_single_space_and_no_newlines(
     between adjacent `#hashtags` (and between preceding title text and `#tag1`), with ZERO newlines
     and ZERO double spaces across all input variations.
     """
-    from human_computer_use import desktop_ops, screen_dom
+    from human_computer_use import desktop_ops
 
     settings = _make_test_settings(tmp_path)
     tlog = TelemetryLogger(settings)
@@ -468,7 +658,6 @@ def test_space_confirmed_hashtags_guarantee_strict_single_space_and_no_newlines(
         lambda x, y, speed_factor=2.6: {"from": {"x": 10, "y": 10}, "to": {"x": x, "y": y}, "duration_ms": 5},
     )
     monkeypatch.setattr(smart_flow, "xlib_button_click", lambda button="left", clicks=1: None)
-    # Speed up micro-sleeps in unit test
     monkeypatch.setattr(desktop_ops.time, "sleep", lambda _s: None)
     monkeypatch.setattr(smart_flow.time, "sleep", lambda _s: None)
 
@@ -496,7 +685,6 @@ def test_space_confirmed_hashtags_guarantee_strict_single_space_and_no_newlines(
     monkeypatch.setattr(desktop_ops, "send_human_key", _fake_key)
     monkeypatch.setattr(smart_flow, "send_human_key", _fake_key)
 
-    # Case 1: fill_element on site="channels" with NO trailing space in title + messy compound tags
     res1 = smart_flow.execute_smart_flow(
         [
             {
@@ -512,10 +700,8 @@ def test_space_confirmed_hashtags_guarantee_strict_single_space_and_no_newlines(
     assert res1["ok"] is True
     rendered1 = "".join(editor_buf)
     assert rendered1 == "测试全绿就敢上线 #AI编程 #大模型 #程序员 #人工智能 #涨知识 #AI #科普 "
-    assert "\n" not in rendered1
-    assert "  " not in rendered1
+    assert "\n" not in rendered1 and "  " not in rendered1
 
-    # Case 2: fill_element on site="channels" with MULTIPLE trailing spaces in title ("   ")
     res2 = smart_flow.execute_smart_flow(
         [
             {
@@ -533,7 +719,6 @@ def test_space_confirmed_hashtags_guarantee_strict_single_space_and_no_newlines(
     assert rendered2 == "测试全绿就敢上线 #AI编程 #大模型 #科普 "
     assert "  " not in rendered2
 
-    # Case 3: Separate `type_text` -> `wait` -> `add_hashtags` steps on site="channels"
     res3 = smart_flow.execute_smart_flow(
         [
             {"action": "type_text", "clear_first": True, "text": "单句标题无空格"},
@@ -548,7 +733,6 @@ def test_space_confirmed_hashtags_guarantee_strict_single_space_and_no_newlines(
     assert rendered3 == "单句标题无空格 #AI编程 #涨知识 #科普 "
     assert "  " not in rendered3 and "\n" not in rendered3
 
-    # Case 4: Bilibili tag pills (`site="bilibili"`, `prefix_hash=False`) -> no `#`, no trailing spaces
     editor_buf.clear()
     res4 = smart_flow.execute_smart_flow(
         [
@@ -565,38 +749,50 @@ def test_space_confirmed_hashtags_guarantee_strict_single_space_and_no_newlines(
     assert "".join(editor_buf) == "人工智能\n涨知识\nAI\n科普\n"
 
 
-def test_borderline_jev_confidence_rescued_when_highly_visible(
+def test_borderline_l2_grid_confidence_rescued_when_highly_visible(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """A hover-style cover box with `visible_prob=0.89` and `confidence=0.59` (vs 0.60 threshold)
-    must succeed instead of aborting the flow over a 0.01 margin.
+    """A hover-style unlabeled cover box resolved via L2 grid with `visible_prob=0.89` and
+    `confidence=0.55` (within 0.06 rescue margin of 0.58) succeeds cleanly.
     """
     settings = _make_test_settings(tmp_path)
     tlog = TelemetryLogger(settings)
+    empty_snap = _make_fake_snap([])
+    monkeypatch.setattr("human_computer_use.screen_dom.extract_screen_dom", lambda frame=None, **kw: empty_snap)
 
-    def _borderline_handler(_req: httpx2.Request) -> httpx2.Response:
+    def _borderline_handler(req: httpx2.Request) -> httpx2.Response:
+        body = json.loads(req.read().decode("utf-8"))
+        if "t0_cell" in body["questions"]:
+            return httpx2.Response(
+                200,
+                json={
+                    "answers": {
+                        "__safety_wall": {"type": "noul", "noul": 0.01, "confidence": 0.99},
+                        "t0_vis": {"type": "noul", "noul": 0.89, "confidence": 0.89},
+                        "t0_cell": {
+                            "type": "choice",
+                            "choice": "I7",
+                            "confidence": 0.55,
+                            "probabilities": {"I7": 0.55},
+                        },
+                    }
+                },
+            )
         return httpx2.Response(
             200,
             json={
-                "model": "jev-1.14.0",
                 "answers": {
-                    "t0_vis": {"type": "noul", "noul": 0.89},
-                    "t0_box": {
-                        "type": "box",
-                        "box": {"left": 0.40, "top": 0.55, "right": 0.48, "bottom": 0.65},
-                        "confidence": 0.59,
-                    },
-                    "zoom_box": {
-                        "type": "box",
-                        "box": {"left": 0.42, "top": 0.42, "right": 0.58, "bottom": 0.58},
-                        "confidence": 0.59,
-                    },
-                    "__safety_wall": {"type": "noul", "noul": 0.01},
-                },
+                    "fine_cell": {
+                        "type": "choice",
+                        "choice": "H8",
+                        "confidence": 0.55,
+                        "probabilities": {"H8": 0.55},
+                    }
+                }
             },
         )
 
-    jev = JevClient(
+    client = GeminiDecisionClient(
         settings=settings,
         telemetry=tlog,
         http_client=httpx2.Client(transport=httpx2.MockTransport(_borderline_handler)),
@@ -622,7 +818,7 @@ def test_borderline_jev_confidence_rescued_when_highly_visible(
             }
         ],
         site="kuaishou",
-        jev_client=jev,
+        jev_client=client,
         telemetry=tlog,
         frame_provider=lambda: PILImage.new("RGB", (2560, 1600)),
     )

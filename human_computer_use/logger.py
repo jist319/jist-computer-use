@@ -261,8 +261,18 @@ def summarize_action_records(
     ]
     tool_calls = [r for r in filtered if r.get("event") == "tool_call"]
     batch_steps = [r for r in filtered if r.get("event") in ("batch_step", "smart_step")]
-    jev_calls = [r for r in filtered if r.get("event") == "jev_api"]
-    total_jev_ms = sum(int(r.get("duration_ms") or 0) for r in jev_calls)
+    decision_calls = [r for r in filtered if r.get("event") in ("decision_api", "jev_api")]
+    l1_text_calls = [
+        r for r in decision_calls if not bool((r.get("params") or {}).get("with_image", False))
+    ]
+    l2_vision_calls = [
+        r for r in decision_calls if bool((r.get("params") or {}).get("with_image", False))
+    ]
+    total_decision_ms = sum(int(r.get("duration_ms") or 0) for r in decision_calls)
+    total_decision_input_tokens = sum(
+        int((((r.get("result") or {}).get("usage") or {}).get("input_tokens")) or 0)
+        for r in decision_calls
+    )
 
     total_exec_ms = sum(int(r.get("duration_ms") or 0) for r in tool_calls)
     # Cap huge idle gaps (> 5 minutes = separate human tasks) when estimating active turn wait
@@ -300,8 +310,13 @@ def summarize_action_records(
         "session_filter": session_id,
         "tool_call_count": len(tool_calls),
         "batch_step_count": len(batch_steps),
-        "jev_api_call_count": len(jev_calls),
-        "total_jev_api_ms": total_jev_ms,
+        "decision_api_call_count": len(decision_calls),
+        "l1_text_call_count": len(l1_text_calls),
+        "l2_vision_call_count": len(l2_vision_calls),
+        "total_decision_api_ms": total_decision_ms,
+        "total_decision_input_tokens": total_decision_input_tokens,
+        "jev_api_call_count": len(decision_calls),
+        "total_jev_api_ms": total_decision_ms,
         "error_count": len(errors),
         "total_local_exec_ms": total_exec_ms,
         "total_llm_wait_gap_ms": total_llm_wait_ms,

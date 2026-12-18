@@ -31,8 +31,8 @@ _PIPE_SPLIT_RE = re.compile(r"[|｜]")
 _TAB_CLOSE_PIPE_RE = re.compile(r"[×xX]\s*[|｜]")
 _BRAND_TRAILING_NAV_RE = re.compile(r"^(.+?[A-Z][a-z]{2,})(new|past|home|top|best|ask|show)$")
 _APP_MENU_TOKEN_RE = re.compile(
-    r"(扩展程序|幻灯片|文件|编辑|查看|视图|插入|格式|排列|表格|数据|工具|插件|窗口|Gemini|帮助|"
-    r"Extensions|Add-ons|Arrange|Format|Insert|Window|Table|Slide|Tools|File|Edit|View|Data|Help)"
+    r"(代码执行程序|扩展程序|幻灯片|运行时|文件|编辑|修改|查看|视图|插入|格式|排列|表格|数据|选择|转到|运行|终端|工具|插件|窗口|Gemini|帮助|"
+    r"Extensions|Selection|Terminal|Runtime|Add-ons|Arrange|Format|Insert|Window|Table|Slide|Tools|File|Edit|View|Data|Help|Run|Go)"
 )
 
 

@@ -17,7 +17,7 @@ from human_computer_use.logger import TelemetryLogger
 
 
 def _make_test_settings(tmp_path: Path) -> Settings:
-    (tmp_path / ".env").write_text("TYPESAFE_API_KEY=ts_test_dummy_key_dom\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("GEMINI_API_KEY=AIzaSy_test_dummy_key_dom\n", encoding="utf-8")
     return Settings(
         project_root=tmp_path,
         log_dir=tmp_path / "logs",
@@ -250,70 +250,63 @@ def test_jev_dom_choice_and_hybrid_autopilot_prefers_ocr_box(
     def _hybrid_handler(req: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        body = req.read().decode("utf-8", errors="ignore")
-        if '"dom_pick"' in body and calls == 1:
-            assert '"el_2"' in body
+        body = json.loads(req.read().decode("utf-8"))
+        # Pure-text L1 guarantee: ZERO image bytes uploaded!
+        assert isinstance(body["input"], str)
+        if "t0_pick" in body["questions"]:
             return httpx.Response(
                 200,
                 json={
-                    "model": "jev-1.14.0",
                     "answers": {
-                        "__safety_wall": {"type": "noul", "noul": 0.01},
-                        "decision": {"type": "choice", "choice": "click_next_ui", "confidence": 0.95},
-                        "dom_pick": {"type": "choice", "choice": "el_2", "confidence": 0.96},
-                        # Intentionally inaccurate visual box to verify OCR pixel_box wins!
-                        "next_ui_box": {
-                            "type": "box",
-                            "box": {"left": 0.10, "top": 0.10, "right": 0.15, "bottom": 0.15},
-                            "confidence": 0.55,
-                        },
-                        "popup_close_box": {
-                            "type": "box",
-                            "box": {"left": 0.5, "top": 0.5, "right": 0.6, "bottom": 0.6},
-                            "confidence": 0.1,
-                        },
-                        "confirm_box": {
-                            "type": "box",
-                            "box": {"left": 0.5, "top": 0.5, "right": 0.6, "bottom": 0.6},
-                            "confidence": 0.1,
-                        },
-                    },
+                        "t0_pick": {
+                            "type": "choice",
+                            "choice": "el_2",
+                            "confidence": 0.94,
+                            "probabilities": {"el_2": 0.94, "__need_vision__": 0.06},
+                        }
+                    }
                 },
             )
-        if '"pick"' in body and '"target_to_click"' in body:
+        if "dom_pick" in body["questions"] and calls == 1:
+            assert "el_2" in body["questions"]["dom_pick"]["criteria"]
             return httpx.Response(
                 200,
                 json={
-                    "model": "jev-1.14.0",
                     "answers": {
-                        "pick": {"type": "choice", "choice": "el_2", "confidence": 0.94}
-                    },
+                        "__safety_text": {"type": "noul", "noul": 0.01, "confidence": 0.99},
+                        "decision": {
+                            "type": "choice",
+                            "choice": "click_next_ui",
+                            "confidence": 0.95,
+                            "probabilities": {"click_next_ui": 0.95},
+                        },
+                        "dom_pick": {
+                            "type": "choice",
+                            "choice": "el_2",
+                            "confidence": 0.96,
+                            "probabilities": {"el_2": 0.96},
+                        },
+                    }
                 },
             )
         return httpx.Response(
             200,
             json={
-                "model": "jev-1.14.0",
                 "answers": {
-                    "__safety_wall": {"type": "noul", "noul": 0.01},
-                    "decision": {"type": "choice", "choice": "goal_complete", "confidence": 0.99},
-                    "dom_pick": {"type": "choice", "choice": "__none__", "confidence": 0.90},
-                    "next_ui_box": {
-                        "type": "box",
-                        "box": {"left": 0.1, "top": 0.1, "right": 0.2, "bottom": 0.2},
-                        "confidence": 0.1,
+                    "__safety_text": {"type": "noul", "noul": 0.01, "confidence": 0.99},
+                    "decision": {
+                        "type": "choice",
+                        "choice": "goal_complete",
+                        "confidence": 0.99,
+                        "probabilities": {"goal_complete": 0.99},
                     },
-                    "popup_close_box": {
-                        "type": "box",
-                        "box": {"left": 0.1, "top": 0.1, "right": 0.2, "bottom": 0.2},
-                        "confidence": 0.1,
+                    "dom_pick": {
+                        "type": "choice",
+                        "choice": "__need_vision__",
+                        "confidence": 0.90,
+                        "probabilities": {"__need_vision__": 0.90},
                     },
-                    "confirm_box": {
-                        "type": "box",
-                        "box": {"left": 0.1, "top": 0.1, "right": 0.2, "bottom": 0.2},
-                        "confidence": 0.1,
-                    },
-                },
+                }
             },
         )
 

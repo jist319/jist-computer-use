@@ -1,11 +1,12 @@
-"""Closed-loop System-1 JEV vision + HumanMoveMouse execution engine.
+"""Closed-loop System-1 Gemini Decision 2 + RapidOCR + HumanMoveMouse execution engine.
 
 Architecture:
 - Antigravity's main LLM (System 2) dispatches a high-level semantic step list ONCE.
-- `execute_smart_flow` runs locally in Python: captures X11 frames in RAM, queries
-  TypeSafe JEV (`/v1/systemone`) in ~200-500ms (batching consecutive static-form fields
-  into a single JEV call!), drives `HumanMoveMouse` physical trajectories, and halts
-  immediately on CAPTCHA/login walls, low confidence, or physical (0,0) fail-safe.
+- `execute_smart_flow` runs locally in Python: extracts exact `[#ID]` text boxes via ONNX
+  `RapidOCR`, resolves labeled controls in ~100ms via L1 pure-text `gemini-decision-2`
+  (ZERO image upload!), escalates unlabeled icons & blank inputs to L2 15x15 two-pass visual
+  grid grounding, auto-heals transient loading/popups locally, and halts immediately on
+  CAPTCHA/login walls, final-publish guards, or physical (0,0) fail-safe.
 """
 
 from __future__ import annotations
@@ -40,7 +41,15 @@ from .human_kinematics import (
     saccade_step_pause_s,
     sample_box_landing_point,
 )
-from .jev_client import JEV_CLIENT, SITE_MEMORY, JevClient, SiteMemoryStore, capture_native_pil
+from .decision_client import (
+    DECISION_CLIENT,
+    JEV_CLIENT,
+    SITE_MEMORY,
+    GeminiDecisionClient,
+    JevClient,
+    SiteMemoryStore,
+    capture_native_pil,
+)
 from .logger import TELEMETRY, TelemetryLogger
 from .screen_dom import (
     extract_screen_dom,
@@ -165,7 +174,14 @@ def _resolve_target_xy_with_memory(
             if pbox
             else t_res["center"]
         )
-        return landing, ("jev_zoom_refined_gauss" if t_res.get("refined_zoom") else "jev_box_gauss")
+        tier = str(t_res.get("tier") or "")
+        if tier == "L1_text":
+            tag = "l1_dom_gauss"
+        elif t_res.get("refined_zoom"):
+            tag = "l2_grid_2pass_gauss"
+        else:
+            tag = "l2_grid_1pass_gauss"
+        return landing, tag
 
     if site and target_id:
         cached = site_memory.lookup(site, target_id, desktop_w, desktop_h)
@@ -705,9 +721,11 @@ def execute_autonomous_goal_loop(
             goal=goal,
             recent_actions=recent_actions[-6:],
             dom_elements=(dom_snap.elements if dom_snap is not None else None),
+            rows_text=(dom_snap.rows_text if dom_snap is not None else ""),
             allow_final_submit=allow_final_submit,
         )
-        jev_calls += 1
+        step_api_calls = int(dec.get("l1_text_calls", 0)) + int(dec.get("l2_vision_calls", 0))
+        jev_calls += max(1, step_api_calls)
         jev_ms += int(dec.get("jev_latency_ms", 0))
 
         if dec["safety"]["blocked"]:
@@ -716,7 +734,7 @@ def execute_autonomous_goal_loop(
                 "action": "autonomous_goal",
                 "halted_reason": "safety_verification_required",
                 "error": (
-                    "Halted: JEV detected CAPTCHA, slider verification, or login wall "
+                    "Halted: Gemini Decision 2 detected CAPTCHA, slider verification, or login wall "
                     f"(prob={dec['safety']['captcha_or_login_wall_prob']})."
                 ),
                 "jev_calls": jev_calls,
@@ -895,6 +913,74 @@ def execute_autonomous_goal_loop(
     return out_max
 
 
+def _action_kind_for_step(act: str) -> str:
+    if act == "locate_and_fill":
+        return "fill"
+    if act == "locate_and_hover":
+        return "hover"
+    return "click"
+
+
+def _inspect_targets_with_auto_heal(
+    *,
+    targets: list[dict[str, Any]],
+    jev_client: GeminiDecisionClient,
+    frame_provider,
+    vis_thresh: float,
+    conf_thresh: float,
+    step_speed: float,
+    max_heal_retries: int,
+) -> tuple[Any, dict[str, Any], int, int, list[str]]:
+    """Run RapidOCR L1 pure-text -> on-demand L2 15x15 visual grid with local System-1 auto-healing."""
+    total_calls = 0
+    total_ms = 0
+    healed_actions: list[str] = []
+    frame = None
+    insp: dict[str, Any] = {}
+
+    for attempt in range(max(0, max_heal_retries) + 1):
+        frame = frame_provider()
+        dw, dh = frame.size
+        insp = jev_client.inspect_desktop_frame(
+            frame,
+            targets=targets,
+            min_visible_prob=vis_thresh,
+            min_box_confidence=conf_thresh,
+        )
+        step_calls = int(insp.get("l1_text_calls", 0)) + int(insp.get("l2_vision_calls", 0))
+        total_calls += max(1, step_calls)
+        total_ms += int(insp.get("jev_latency_ms", 0))
+
+        if insp["safety"]["blocked"]:
+            return frame, insp, total_calls, total_ms, healed_actions
+
+        all_ready = all(
+            bool((insp["targets"].get(t["id"]) or {}).get("actionable")) for t in targets
+        )
+        if all_ready or attempt >= max_heal_retries:
+            return frame, insp, total_calls, total_ms, healed_actions
+
+        ui_state = str(insp.get("ui_state") or "ready")
+        popup_el = insp.get("popup_element")
+        if ui_state == "popup_obstructing" and popup_el is not None:
+            landing = sample_box_landing_point(popup_el.box, dw, dh)
+            xlib_glide(landing["x"], landing["y"], speed_factor=step_speed)
+            time.sleep(aim_settle_delay_s())
+            xlib_button_click("left", 1)
+            time.sleep(0.35)
+            healed_actions.append(f"dismissed_popup:{popup_el.text}")
+            continue
+
+        if ui_state == "loading":
+            time.sleep(1.1)
+            healed_actions.append("waited_loading_1100ms")
+            continue
+
+        break
+
+    return frame, insp, total_calls, total_ms, healed_actions
+
+
 def execute_smart_flow(
     steps: list[dict[str, Any]],
     *,
@@ -973,27 +1059,39 @@ def execute_smart_flow(
                     j += 1
 
                 if len(group_indices) > 1:
-                    frame = frame_provider()
-                    dw, dh = frame.size
                     batch_targets = [
                         {
                             "id": f"grp_{k}",
                             "description": str(steps[g_i].get("target", "")),
+                            "action_kind": _action_kind_for_step(str(steps[g_i].get("action", ""))),
+                            "match_mode": str(steps[g_i].get("match_mode", "")),
                         }
                         for k, g_i in enumerate(group_indices)
                     ]
-                    insp = jev_client.inspect_desktop_frame(
-                        frame,
-                        targets=batch_targets,
-                        min_visible_prob=vis_thresh,
-                        min_box_confidence=conf_thresh,
+                    heal_budget = int(
+                        step.get(
+                            "auto_heal_retries",
+                            0
+                            if step.get("optional")
+                            else jev_client.settings.smart_step_auto_heal_retries,
+                        )
                     )
-                    total_jev_calls += 1
-                    total_jev_ms += int(insp.get("jev_latency_ms", 0))
+                    frame, insp, b_calls, b_ms, b_heals = _inspect_targets_with_auto_heal(
+                        targets=batch_targets,
+                        jev_client=jev_client,
+                        frame_provider=frame_provider,
+                        vis_thresh=vis_thresh,
+                        conf_thresh=conf_thresh,
+                        step_speed=step_speed,
+                        max_heal_retries=heal_budget,
+                    )
+                    dw, dh = frame.size
+                    total_jev_calls += b_calls
+                    total_jev_ms += b_ms
 
                     if insp["safety"]["blocked"]:
                         err = (
-                            "Halted: JEV detected a CAPTCHA, slider verification, or login wall "
+                            "Halted: Gemini Decision 2 detected a CAPTCHA, slider verification, or login wall "
                             f"(prob={insp['safety']['captcha_or_login_wall_prob']}). Please complete manually."
                         )
                         return {
@@ -1236,16 +1334,33 @@ def execute_smart_flow(
             elif act in ("locate_and_click", "locate_and_fill", "locate_and_hover"):
                 target_desc = str(step["target"])
                 target_mem_id = str(step.get("target_id") or target_desc)
-                frame = frame_provider()
-                dw, dh = frame.size
-                insp = jev_client.inspect_desktop_frame(
-                    frame,
-                    targets=[{"id": "t0", "description": target_desc}],
-                    min_visible_prob=vis_thresh,
-                    min_box_confidence=conf_thresh,
+                heal_budget = int(
+                    step.get(
+                        "auto_heal_retries",
+                        0
+                        if step.get("optional")
+                        else jev_client.settings.smart_step_auto_heal_retries,
+                    )
                 )
-                total_jev_calls += 1
-                total_jev_ms += int(insp.get("jev_latency_ms", 0))
+                frame, insp, s_calls, s_ms, s_heals = _inspect_targets_with_auto_heal(
+                    targets=[
+                        {
+                            "id": "t0",
+                            "description": target_desc,
+                            "action_kind": _action_kind_for_step(act),
+                            "match_mode": str(step.get("match_mode", "")),
+                        }
+                    ],
+                    jev_client=jev_client,
+                    frame_provider=frame_provider,
+                    vis_thresh=vis_thresh,
+                    conf_thresh=conf_thresh,
+                    step_speed=step_speed,
+                    max_heal_retries=heal_budget,
+                )
+                dw, dh = frame.size
+                total_jev_calls += s_calls
+                total_jev_ms += s_ms
 
                 if insp["safety"]["blocked"]:
                     r = {
@@ -1259,35 +1374,57 @@ def execute_smart_flow(
                     }
                 else:
                     t_res = insp["targets"]["t0"]
-                    center, src_tag = _resolve_target_xy_with_memory(
-                        t_res,
-                        site=step_site,
-                        target_id=target_mem_id,
-                        description=target_desc,
-                        desktop_w=dw,
-                        desktop_h=dh,
-                        min_visible_prob=vis_thresh,
-                        min_confidence=conf_thresh,
-                        site_memory=site_memory,
-                    )
-                    if center is None:
+                    matched_lbl = str(t_res.get("matched_text") or "")
+                    if (
+                        not allow_final_submit
+                        and matched_lbl
+                        and _is_guarded_submit_target(matched_lbl, box=t_res.get("pixel_box"))
+                    ):
                         r = {
                             "ok": False,
                             "action": act,
-                            "halted_reason": "low_confidence_or_not_visible",
-                            "error": src_tag,
-                            "jev_target": t_res,
+                            "halted_reason": "final_submit_guarded",
+                            "error": (
+                                f"Stopped before final submit/publish OCR control `{matched_lbl}` "
+                                "(allow_final_submit=False)."
+                            ),
                         }
                     else:
-                        r = _actuate_located_step(
-                            step,
-                            center,
-                            src_tag,
-                            speed_factor,
+                        center, src_tag = _resolve_target_xy_with_memory(
+                            t_res,
                             site=step_site,
+                            target_id=target_mem_id,
+                            description=target_desc,
+                            desktop_w=dw,
+                            desktop_h=dh,
+                            min_visible_prob=vis_thresh,
+                            min_confidence=conf_thresh,
+                            site_memory=site_memory,
                         )
-                        r["jev_latency_ms"] = insp["jev_latency_ms"]
-                        r["confidence"] = t_res["confidence"]
+                        if center is None:
+                            r = {
+                                "ok": False,
+                                "action": act,
+                                "halted_reason": "low_confidence_or_not_visible",
+                                "error": src_tag,
+                                "jev_target": t_res,
+                            }
+                        else:
+                            r = _actuate_located_step(
+                                step,
+                                center,
+                                src_tag,
+                                speed_factor,
+                                site=step_site,
+                            )
+                            r["jev_latency_ms"] = insp["jev_latency_ms"]
+                            r["confidence"] = t_res["confidence"]
+                            r["decision_tier"] = t_res.get("tier", "L1_text")
+                            if t_res.get("matched_element_id") is not None:
+                                r["matched_element_id"] = t_res["matched_element_id"]
+                                r["matched_text"] = matched_lbl
+                            if s_heals:
+                                r["auto_healed"] = s_heals
 
             elif act in ("autonomous_goal", "autopilot"):
                 r = execute_autonomous_goal_loop(

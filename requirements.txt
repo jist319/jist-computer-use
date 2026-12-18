@@ -1,3 +1,4 @@
+google-genai>=3.2.0
 httpx2>=2.18.0
 humanmovemouse>=1.2.0
 mcp>=2.3.0
