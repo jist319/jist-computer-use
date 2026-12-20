@@ -297,10 +297,12 @@ def test_claim_ttl_expiry_and_single_window_atomic_rotation(tmp_path: Path, monk
     monkeypatch.setattr(desktop_ops, "activate_window_impl", lambda **_kw: {"ok": True})
     monkeypatch.setattr(desktop_ops.subprocess, "Popen", _DummyPopen)
 
+    # 1b) With `replace_tabs=False`, LLM passing `new_window=True` must be suppressed and append into 101!
     res_reuse = open_chrome_tabs_impl(
         ["https://channels.weixin.qq.com"],
         profile="A学长",
         new_window=True,
+        replace_tabs=False,
         wait_ms=100,
     )
     assert res_reuse["ok"] is True
@@ -310,8 +312,9 @@ def test_claim_ttl_expiry_and_single_window_atomic_rotation(tmp_path: Path, monk
     assert "--new-window" not in launched_cmds[-1]
     assert closed_wids == []
 
-    # 2) Age window 101 past 10 minutes (650s >= 600s) -> must atomically open fresh 301 & close 101!
-    record_window_activity(101, ":99", ephemeral=False, lock_dir=lock_dir, now=time.time() - 650.0)
+    # 2) Default `replace_tabs=None` on `:99` must IMMEDIATELY atomically open fresh 301 & close old 101
+    #    (even when `profile_windows` cache was cleared and window 101 was used 30s ago!)
+    desktop_ops._profile_windows_file(":99").unlink(missing_ok=True)
     res_rot = open_chrome_tabs_impl(
         ["https://member.bilibili.com"],
         profile="A学长",

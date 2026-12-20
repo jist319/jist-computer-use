@@ -390,7 +390,7 @@ def open_chrome_tabs(
     replace_tabs: bool | None = None,
     screenshot_after: bool = True,
 ) -> list[ImageContent | TextContent]:
-    """Open URLs in Chrome, automatically reusing the single window for `profile` (e.g. `'A学长'`, `'Default'`, `'1'`, `'2'`) and rotating away stale >10min old tabs (`replace_tabs=True` forces immediate clean-tab rotation; avoid `new_window=True`)."""
+    """Open URLs in Chrome, enforcing 1 window per `profile` (e.g. `'A学长'`, `'Default'`, `'1'`, `'2'`). On `:99` isolated desktop, automatically replaces previous accumulated tabs with ONLY `urls` by default (`replace_tabs=False` to append without closing existing tabs; avoid `new_window=True`)."""
 
     def _run(_seq: int) -> tuple[list[ImageContent | TextContent], dict[str, Any]]:
         res = open_chrome_tabs_impl(
@@ -786,7 +786,7 @@ def get_screen_map(
                 {"id": f"icon_{i}", "description": desc}
                 for i, desc in enumerate(extra_icon_targets)
             ]
-            insp = JEV_CLIENT.inspect_desktop_frame(frame, targets=t_specs)
+            insp = DECISION_CLIENT.inspect_desktop_frame(frame, targets=t_specs)
             jev_ms = int(insp.get("jev_latency_ms", 0))
             for t_val in (insp.get("targets") or {}).values():
                 if t_val.get("visible"):

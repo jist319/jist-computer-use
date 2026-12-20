@@ -29,8 +29,8 @@ Whenever operating the desktop, Chrome browser, native GUI apps, or creator plat
 3. **Pure-Text Screen DOM (`get_screen_map` -> `click_element`) & Autonomous Export (`jev_autopilot`)**:
    - Read tables and metrics via `get_screen_map()` (~0.5s, 0 image tokens) instead of `screenshot()`.
    - Use `jev_autopilot(goal="...", screenshot_after=false)` for unfamiliar analytics menus and automatic `.csv`/`.xlsx` save-dialog confirmation.
-4. **Single-Window Chrome Reuse & Background Desktop Isolation**:
-   - Pass `profile="<profile name or directory>"` to `open_chrome_tabs(..., screenshot_after=false)` and omit `new_window=true`.
+4. **Single-Window Clean-Tab Chrome Reuse & Background Desktop Isolation**:
+   - Pass `profile="<profile name or directory>"` to `open_chrome_tabs(..., screenshot_after=false)` and omit `new_window=true`. Keep each `open_chrome_tabs` batch concise (`<= 4` URLs); on `:99`, `open_chrome_tabs` automatically replaces previous tabs by default (`replace_tabs=false` only when appending), and always close `target="_blank"` popup sub-tabs via `{"action": "close_tab"}` after reading.
    - Shortcuts like `ctrl+v` / `ctrl+a` / `ctrl+w` / `ctrl+1..9` automatically map to `Command` (`⌘`) on macOS.
    - Never solve CAPTCHAs or bypass anti-bot challenges (halt and ask the user to take over via `jcu desktop monitor`). Stop before final "Publish / Pay / Delete" buttons unless explicitly instructed.
 """

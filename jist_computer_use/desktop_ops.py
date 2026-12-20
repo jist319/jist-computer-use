@@ -340,6 +340,22 @@ def record_window_profile(
         pass
 
 
+def _infer_chrome_proc_profile_dir(pid: int | None) -> str | None:
+    """Read `--profile-directory=...` from `/proc/<pid>/cmdline` on Linux as a stateless fallback."""
+    if not pid or pid <= 0 or not sys.platform.startswith("linux"):
+        return None
+    try:
+        raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+        for arg_b in raw.split(b"\x00"):
+            if arg_b.startswith(b"--profile-directory="):
+                val = arg_b.split(b"=", 1)[1].decode("utf-8", errors="replace").strip()
+                if val:
+                    return val
+    except OSError:
+        pass
+    return None
+
+
 def _window_demands_attention(window_id: int) -> bool:
     """Check if Openbox/WM marked `window_id` with `_NET_WM_STATE_DEMANDS_ATTENTION`."""
     if not window_id or not shutil.which("xprop"):
@@ -423,17 +439,33 @@ def list_windows_data() -> dict[str, Any]:
                 }
             )
     active_dpy = get_active_display()
+    avail_profiles = list_chrome_profiles(active_dpy)
     live_wids = {int(w["window_id"]) for w in windows}
     recorded_profiles = get_recorded_window_profiles(active_dpy, live_wids=live_wids)
+    chrome_windows = [
+        w for w in windows if "google-chrome" in str(w.get("wm_class", "")).lower()
+    ]
     for w in windows:
         p_meta = recorded_profiles.get(int(w["window_id"]))
+        if p_meta is None and len(chrome_windows) == 1 and w in chrome_windows:
+            inferred_dir = _infer_chrome_proc_profile_dir(w.get("pid"))
+            if inferred_dir:
+                matched_p = next(
+                    (p for p in avail_profiles if p["directory"] == inferred_dir),
+                    None,
+                )
+                p_meta = {
+                    "directory": inferred_dir,
+                    "name": matched_p["name"] if matched_p else inferred_dir,
+                }
+                record_window_profile(int(w["window_id"]), p_meta, display=active_dpy)
         if p_meta:
             w["chrome_profile"] = p_meta["directory"]
             w["chrome_profile_name"] = p_meta["name"]
     return {
         "active_window_id": active_id,
         "windows": windows,
-        "chrome_profiles": list_chrome_profiles(active_dpy),
+        "chrome_profiles": avail_profiles,
     }
 
 
@@ -1578,6 +1610,19 @@ def open_chrome_tabs_impl(
         all_profile_wids = [
             wid for wid, meta in recorded.items() if meta.get("directory") == profile_dir_name
         ]
+        # Stateless recovery if `profile_windows` cache was cleared or Chrome was already running:
+        if not all_profile_wids and chrome_wins:
+            unrecorded_wids = [
+                int(w["window_id"]) for w in chrome_wins if int(w["window_id"]) not in recorded
+            ]
+            pinned_pre = get_pinned_window(active_dpy)
+            if pinned_pre in unrecorded_wids and pinned_pre not in other_claims:
+                all_profile_wids = [pinned_pre]
+            elif len(chrome_wins) == 1 and unrecorded_wids:
+                inferred_dir = _infer_chrome_proc_profile_dir(chrome_wins[0].get("pid"))
+                avail_p = wdata.get("chrome_profiles") or list_chrome_profiles(active_dpy)
+                if inferred_dir in (profile_dir_name, None) or len(avail_p) <= 1:
+                    all_profile_wids = [unrecorded_wids[0]]
         matching_wids = [wid for wid in all_profile_wids if wid not in other_claims]
         if matching_wids:
             pinned_wid = get_pinned_window(active_dpy)
@@ -1639,8 +1684,10 @@ def open_chrome_tabs_impl(
                 else:
                     target_wid = _pick_preferred_chrome_window(chrome_wins)
 
-    # Atomic Window Rotation: replace stale (>10 min idle) or `replace_tabs=True` window on `:99`
-    # by opening a clean window of the same profile first, then gracefully closing the bloated old window!
+    # Atomic Window Rotation on isolated virtual desktop (`:99`):
+    # By default (`replace_tabs is None` or `replace_tabs is True`), every `open_chrome_tabs` call on `:99`
+    # opens a clean window of the same profile with ONLY `clean_urls` and closes the old tab-bloated window!
+    # Pass `replace_tabs=False` explicitly only when appending tabs to the currently open window.
     rotate_old_wid: int | None = None
     if (
         is_virt
@@ -1648,16 +1695,13 @@ def open_chrome_tabs_impl(
         and not effective_new_window
         and target_wid not in other_claims
     ):
-        win_idle_sec = get_window_idle_seconds(target_wid, active_dpy)
-        want_rotate = (replace_tabs is True) or (
-            replace_tabs is None
-            and SETTINGS.stale_window_rotate_sec > 0.0
-            and win_idle_sec is not None
-            and win_idle_sec >= SETTINGS.stale_window_rotate_sec
-        )
+        want_rotate = replace_tabs is not False
         if want_rotate:
             rec_meta = recorded.get(target_wid)
             rot_dir = profile_dir_name or (rec_meta.get("directory") if rec_meta else None)
+            if rot_dir is None:
+                win_obj = next((w for w in chrome_wins if int(w["window_id"]) == target_wid), None)
+                rot_dir = _infer_chrome_proc_profile_dir(win_obj.get("pid") if win_obj else None)
             avail_profiles = wdata.get("chrome_profiles") or list_chrome_profiles(active_dpy)
             if rot_dir or len(avail_profiles) <= 1:
                 if profile_dir_name is None and rot_dir:
@@ -1744,8 +1788,16 @@ def open_chrome_tabs_impl(
     rotated_closed = False
     if rotate_old_wid is not None:
         if target_wid is not None and target_wid != rotate_old_wid:
-            cres = close_window_impl(rotate_old_wid, display=active_dpy, wait_ms=800)
+            cres = close_window_impl(rotate_old_wid, display=active_dpy, wait_ms=900)
             rotated_closed = bool(cres.get("closed"))
+            if not rotated_closed and is_virt:
+                # Dismiss potential `beforeunload` ("Leave site?") confirmation on `:99` old draft tab
+                activate_window_impl(window_id=rotate_old_wid)
+                time.sleep(0.12)
+                send_human_key("Return")
+                time.sleep(0.15)
+                cres2 = close_window_impl(rotate_old_wid, display=active_dpy, wait_ms=700)
+                rotated_closed = bool(cres2.get("closed"))
         elif target_wid is None:
             target_wid = rotate_old_wid
 

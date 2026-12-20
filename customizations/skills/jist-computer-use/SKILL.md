@@ -40,7 +40,7 @@ description: >-
 ## 2. Best Pattern for Pulling Multi-Platform Creator Data (拉取平台数据)
 
 ### Step 1: Identify the Creator Chrome Window or Profile (`list_windows` / `profile`)
-Call `list_windows` once (`7ms`) to inspect open Chrome windows and `chrome_profiles` (the user often keeps separate Chrome profiles, e.g. Profile 1 `"您的 Chrome"` for competitor research and Profile 2 `"A学长"` for video publishing). Pass `profile="<profile name or directory>"` (e.g. `profile="A学长"`) or `window_id=<creator_wid>` to `open_chrome_tabs(..., screenshot_after=false)` so tabs open inside that profile's **single shared window** (**do NOT pass `new_window=true`**; stale >10min windows automatically rotate away old tabs, or pass `replace_tabs=true` when starting an unrelated batch of URLs):
+Call `list_windows` once (`7ms`) to inspect open Chrome windows and `chrome_profiles` (the user often keeps separate Chrome profiles, e.g. Profile 1 `"您的 Chrome"` for competitor research and Profile 2 `"A学长"` for video publishing). Pass `profile="<profile name or directory>"` (e.g. `profile="A学长"`) or `window_id=<creator_wid>` to `open_chrome_tabs(..., screenshot_after=false)` so tabs open inside that profile's **single shared window** (**do NOT pass `new_window=true`, and keep each `open_chrome_tabs` batch concise at `<= 4–5` URLs**; on `:99`, `open_chrome_tabs` **automatically replaces previous accumulated tabs by default** unless you pass `replace_tabs=false`, and whenever clicking an item opens a `target="_blank"` detail tab, close it with `{"action": "close_tab"}` right after reading):
 - **快手**: `https://cp.kuaishou.com/statistics/overview`
 - **B站**: `https://member.bilibili.com/platform/data-up/index`
 - **小红书**: `https://creator.xiaohongshu.com/statistics/account`
