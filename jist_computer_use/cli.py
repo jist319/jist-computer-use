@@ -91,6 +91,12 @@ def main(argv: list[str] | None = None) -> int:
 
         run_stdio_server()
         return 0
+
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     if args_list == ["--doctor"]:
         return _cmd_doctor(as_json=True)
     if args_list in (["-V"], ["--version"]):

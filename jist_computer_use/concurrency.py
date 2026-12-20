@@ -64,11 +64,11 @@ def get_lock_dir(override_dir: Path | None = None) -> Path:
     """Return user-private lock & window-claim directory across Linux, macOS, and Windows."""
     base = override_dir or SETTINGS.lock_dir
     if base is None:
-        if sys.platform == "win32":
+        if _IS_WINDOWS_KERNEL:
             local_app = os.environ.get("LOCALAPPDATA", "").strip()
             root = Path(local_app) if local_app else Path(tempfile.gettempdir())
             base = root / "JistComputerUse" / "locks"
-        elif sys.platform == "darwin":
+        elif sys.platform == "darwin" and hasattr(os, "getuid"):
             base = Path(tempfile.gettempdir()) / f"jcu_uid{os.getuid()}"
         else:
             xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()

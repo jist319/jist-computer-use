@@ -207,11 +207,15 @@ def test_mcp_stdio_initialize_handshake_succeeds_with_background_prewarm() -> No
         )
         + "\n"
     )
+    import os
+
     proc = subprocess.run(
         [sys.executable, str(server_py)],
         input=init_req,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONUTF8": "1"},
         timeout=10,
         check=False,
     )

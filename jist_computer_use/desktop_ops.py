@@ -1341,7 +1341,7 @@ def hibernate_idle_virtual_chrome(
                 break
             time.sleep(0.12)
 
-        if _is_agent_chrome_running(profile_dir):
+        if _is_agent_chrome_running(profile_dir) and hasattr(os, "getuid"):
             subprocess.run(
                 ["pkill", "-TERM", "-u", str(os.getuid()), "-f", "--", f"--user-data-dir={profile_dir}"],
                 check=False,
@@ -1424,10 +1424,11 @@ def build_chrome_launch_command(
 
         dpy_num = active_dpy.lstrip(":").split(".", 1)[0] or "99"
         xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        uid_num = os.getuid() if hasattr(os, "getuid") else 0
         proxy_base = (
             Path(xdg_runtime) / "jcu"
             if (xdg_runtime and os.path.isdir(xdg_runtime))
-            else Path(f"/tmp/jcu_uid{os.getuid()}")
+            else Path(f"/tmp/jcu_uid{uid_num}")
         )
         proxy_sock = proxy_base / f"dbus_proxy_{dpy_num}.sock"
         if not proxy_sock.exists() and shutil.which("xdg-dbus-proxy"):
@@ -1461,16 +1462,17 @@ def build_chrome_launch_command(
         env["XDG_CURRENT_DESKTOP"] = "Openbox"
         dbus_bin = shutil.which("dbus-run-session")
         has_running_agent_chrome = False
-        try:
-            proc = subprocess.run(
-                ["pgrep", "-u", str(os.getuid()), "-f", "--", f"--user-data-dir={profile_dir}"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            has_running_agent_chrome = proc.returncode == 0
-        except Exception:
-            pass
+        if hasattr(os, "getuid"):
+            try:
+                proc = subprocess.run(
+                    ["pgrep", "-u", str(os.getuid()), "-f", "--", f"--user-data-dir={profile_dir}"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                has_running_agent_chrome = proc.returncode == 0
+            except Exception:
+                pass
 
         if dbus_bin and not has_running_agent_chrome:
             env.pop("DBUS_SESSION_BUS_ADDRESS", None)
@@ -1687,7 +1689,7 @@ def open_chrome_tabs_impl(
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
     }
-    if sys.platform == "win32":
+    if os.name == "nt":
         popen_kwargs["creationflags"] = (
             getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
