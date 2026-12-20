@@ -14,14 +14,30 @@ from typing import Any, Literal
 
 from .concurrency import (
     _sanitize_display_key,
+    clear_display_window_tracking,
+    get_display_idle_seconds,
     get_lock_dir,
     get_other_claimed_windows,
     get_pinned_window,
+    get_stale_ephemeral_windows,
+    get_window_idle_seconds,
+    is_window_ephemeral,
     pin_session_window,
+    pop_session_ephemeral_windows,
+    record_window_activity,
+    remove_window_activity,
+    try_nonblocking_display_lock,
 )
 from .config import SETTINGS
-from .human_kinematics import hashtag_popup_wait_s, lognormal_delay_s
-from .x11_driver import get_active_display, get_display, is_virtual_display, xlib_key_chord
+from .human_kinematics import hashtag_popup_wait_s, keystroke_inter_char_delay_s, lognormal_delay_s
+from .logger import TELEMETRY
+from .x11_driver import (
+    get_active_display,
+    get_display,
+    is_virtual_display,
+    xlib_key_chord,
+    xlib_type_ascii_char,
+)
 
 DIALOG_KEYWORDS = (
     "打开",
@@ -519,9 +535,28 @@ def ensure_pinned_window_focused() -> int | None:
     return pinned_wid
 
 
+def should_use_burst_keystrokes(
+    text: str,
+    method: Literal["paste", "keys", "auto"] = "auto",
+    *,
+    max_auto_ascii_len: int = 28,
+) -> bool:
+    """Decide whether `text` should be entered via staggered XTEST keystrokes (`keys`) vs `paste`."""
+    if not text or not text.isascii():
+        return False
+    if method == "paste":
+        return False
+    if method == "keys":
+        return True
+    # method == "auto": short single-line printable ASCII (timestamps, numbers, short queries) -> realistic typing
+    if len(text) > max_auto_ascii_len or "\n" in text or "\r" in text or "\t" in text:
+        return False
+    return all(0x20 <= ord(ch) <= 0x7E for ch in text)
+
+
 def type_text_impl(
     text: str,
-    method: Literal["paste", "keys"] = "paste",
+    method: Literal["paste", "keys", "auto"] = "auto",
     clear_first: bool = False,
     press_enter: bool = False,
 ) -> dict[str, Any]:
@@ -531,20 +566,24 @@ def type_text_impl(
         send_human_key("BackSpace")
         time.sleep(lognormal_delay_s(58.0, sigma=0.28, min_ms=32.0, max_ms=115.0))
 
-    effective_method = "paste" if (method == "paste" or not text.isascii()) else "keys"
+    effective_method = "keys" if should_use_burst_keystrokes(text, method) else "paste"
     if effective_method == "paste":
         paste_clipboard_text(text)
     else:
-        for ch in text:
+        prev_ch = ""
+        for idx, ch in enumerate(text):
+            if idx > 0:
+                time.sleep(keystroke_inter_char_delay_s(prev_ch, ch))
             if ch == "\n":
                 send_human_key("Return")
             elif ch == " ":
                 send_human_key("space")
-            elif ch.isalnum():
-                send_human_key(ch)
-            else:
-                subprocess.run(["xdotool", "type", "--delay", "0", "--", ch], check=False)
-            time.sleep(lognormal_delay_s(54.0, sigma=0.36, min_ms=24.0, max_ms=155.0))
+            elif not xlib_type_ascii_char(ch):
+                if ch.isalnum():
+                    send_human_key(ch)
+                else:
+                    subprocess.run(["xdotool", "type", "--delay", "0", "--", ch], check=False)
+            prev_ch = ch
 
     if press_enter:
         time.sleep(lognormal_delay_s(78.0, sigma=0.30, min_ms=42.0, max_ms=150.0))
@@ -823,6 +862,381 @@ def confirm_save_dialog_impl(
     }
 
 
+def _is_agent_chrome_running(user_data_dir: Path) -> bool:
+    try:
+        proc = subprocess.run(
+            ["pgrep", "-u", str(os.getuid()), "-f", "--", f"--user-data-dir={user_data_dir}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def ensure_chrome_memory_saver_configured(user_data_dir: Path | None = None) -> bool:
+    """Enable Chrome native Memory Saver (`high_efficiency_mode.state = 2`) and clean exit flags when stopped.
+
+    Uses Chrome's standard `Local State` preference schema (identical to `chrome://settings/performance`,
+    zero command-line fingerprint overhead) and only mutates JSON when Chrome is not actively running.
+    """
+    base_dir = user_data_dir or SETTINGS.virtual_chrome_user_data_dir
+    if _is_agent_chrome_running(base_dir):
+        return False
+    try:
+        base_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+
+    updated = False
+    local_state_path = base_dir / "Local State"
+    try:
+        ls_data: dict[str, Any] = {}
+        if local_state_path.is_file():
+            loaded = json.loads(local_state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                ls_data = loaded
+        perf = ls_data.setdefault("performance_tuning", {})
+        if not isinstance(perf, dict):
+            perf = {}
+            ls_data["performance_tuning"] = perf
+        hem = perf.setdefault("high_efficiency_mode", {})
+        if not isinstance(hem, dict):
+            hem = {}
+            perf["high_efficiency_mode"] = hem
+        if hem.get("state") != 2:
+            hem["state"] = 2
+            tmp_ls = local_state_path.with_suffix(".tmp")
+            tmp_ls.write_text(json.dumps(ls_data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_ls, local_state_path)
+            updated = True
+    except Exception:
+        pass
+
+    # Mark all profile Preferences as cleanly exited so restarted Chrome never shows a crash infobar
+    for pref_path in base_dir.glob("*/Preferences"):
+        if not pref_path.is_file():
+            continue
+        try:
+            p_data = json.loads(pref_path.read_text(encoding="utf-8"))
+            if not isinstance(p_data, dict):
+                continue
+            prof = p_data.setdefault("profile", {})
+            if isinstance(prof, dict) and (
+                prof.get("exit_type") != "Normal" or prof.get("exited_cleanly") is not True
+            ):
+                prof["exit_type"] = "Normal"
+                prof["exited_cleanly"] = True
+                tmp_p = pref_path.with_suffix(".tmp")
+                tmp_p.write_text(json.dumps(p_data, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp_p, pref_path)
+                updated = True
+        except Exception:
+            continue
+    return updated
+
+
+def has_active_crdownloads(max_age_sec: float = 600.0) -> bool:
+    """Return True if Chrome has an actively updating `.crdownload` file in `~/下载` or `~/Downloads`."""
+    now = time.time()
+    home = Path.home()
+    for folder_name in ("下载", "Downloads"):
+        d = home / folder_name
+        if not d.is_dir():
+            continue
+        try:
+            for item in d.iterdir():
+                if item.name.endswith(".crdownload") and item.is_file():
+                    if (now - item.stat().st_mtime) <= max_age_sec:
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def close_window_impl(
+    window_id: int | None = None,
+    *,
+    display: str | None = None,
+    only_ephemeral: bool = False,
+    wait_ms: int = 900,
+) -> dict[str, Any]:
+    """Gracefully close an X11 window via EWMH `WM_DELETE_WINDOW` (`wmctrl -i -c` / `xdotool windowclose`)."""
+    active_dpy = (display or get_active_display()).strip()
+    target_wid = int(window_id) if window_id is not None else get_pinned_window(active_dpy)
+    if not target_wid:
+        return {"ok": False, "action": "close_window", "error": "No target window_id or pinned window"}
+
+    if not is_virtual_display(active_dpy) and window_id is None:
+        return {
+            "ok": False,
+            "action": "close_window",
+            "error": "Refusing implicit window close on physical host display without explicit window_id",
+        }
+
+    if only_ephemeral and not is_window_ephemeral(target_wid, active_dpy):
+        return {
+            "ok": True,
+            "action": "close_window",
+            "window_id": target_wid,
+            "closed": False,
+            "skipped_reason": "not_ephemeral",
+        }
+
+    cmd_env = dict(os.environ)
+    cmd_env["DISPLAY"] = active_dpy
+    wmctrl_bin = shutil.which("wmctrl") or os.path.expanduser("~/.local/bin/wmctrl")
+    sent = False
+    if wmctrl_bin and os.path.exists(wmctrl_bin):
+        res_wm = subprocess.run(
+            [wmctrl_bin, "-i", "-c", hex(int(target_wid))],
+            env=cmd_env,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+        sent = res_wm.returncode == 0
+    if not sent and shutil.which("xdotool"):
+        subprocess.run(
+            ["xdotool", "windowclose", str(int(target_wid))],
+            env=cmd_env,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+
+    closed = True
+    if wait_ms > 0:
+        deadline = time.monotonic() + min(4.0, max(0.1, wait_ms / 1000.0))
+        while time.monotonic() < deadline:
+            try:
+                if wmctrl_bin and os.path.exists(wmctrl_bin):
+                    raw = subprocess.check_output(
+                        [wmctrl_bin, "-l"],
+                        env=cmd_env,
+                        text=True,
+                        stderr=subprocess.DEVNULL,
+                        timeout=1.5,
+                    )
+                    still_there = any(
+                        int(line.split(None, 1)[0], 16) == target_wid
+                        for line in raw.splitlines()
+                        if line.strip()
+                    )
+                else:
+                    still_there = False
+            except Exception:
+                still_there = False
+            if not still_there:
+                closed = True
+                break
+            closed = False
+            time.sleep(0.08)
+
+    if closed:
+        remove_window_activity(target_wid, active_dpy)
+        if get_pinned_window(active_dpy) == target_wid:
+            pin_session_window(None, active_dpy)
+
+    return {
+        "ok": True,
+        "action": "close_window",
+        "display": active_dpy,
+        "window_id": target_wid,
+        "closed": closed,
+    }
+
+
+def close_chrome_tab_impl(count: int = 1) -> dict[str, Any]:
+    """Close `count` tabs in the active Chrome window via `Ctrl+W`, stopping if the window closes."""
+    n = max(1, min(20, int(count)))
+    closed_tabs = 0
+    for i in range(n):
+        wdata = list_windows_data()
+        act_id = wdata.get("active_window_id")
+        act_win = next((w for w in wdata.get("windows", []) if w["window_id"] == act_id), None)
+        if act_win is None or "chrome" not in str(act_win.get("wm_class", "")).lower():
+            break
+        send_human_key("ctrl+w")
+        closed_tabs += 1
+        if i < n - 1:
+            time.sleep(lognormal_delay_s(115.0, sigma=0.22, min_ms=75.0, max_ms=180.0))
+    return {"ok": True, "action": "close_tab", "closed_count": closed_tabs}
+
+
+def cleanup_session_ephemeral_windows(display: str | None = None) -> list[int]:
+    """Close any temporary concurrency Chrome windows spawned by this MCP process (safe `atexit` hook)."""
+    closed: list[int] = []
+    for dpy, wid in pop_session_ephemeral_windows(display):
+        if not is_virtual_display(dpy):
+            continue
+        try:
+            res = close_window_impl(wid, display=dpy, wait_ms=350)
+            if res.get("closed"):
+                closed.append(wid)
+        except Exception:
+            continue
+    return closed
+
+
+def reap_stale_ephemeral_chrome_windows(
+    display: str | None = None,
+    *,
+    chrome_wins: list[dict[str, Any]] | None = None,
+) -> list[int]:
+    """Close expired temporary concurrency windows on `:99` while keeping at least 1 primary window alive."""
+    active_dpy = (display or get_active_display()).strip()
+    if not is_virtual_display(active_dpy):
+        return []
+    wins = (
+        chrome_wins
+        if chrome_wins is not None
+        else [
+            w
+            for w in list_windows_data()["windows"]
+            if "google-chrome" in str(w.get("wm_class", "")).lower()
+        ]
+    )
+    if len(wins) <= 1:
+        return []
+
+    live_wids = {int(w["window_id"]) for w in wins}
+    stale_ephemeral = get_stale_ephemeral_windows(active_dpy, live_wids=live_wids)
+    if not stale_ephemeral:
+        return []
+
+    closed_wids: list[int] = []
+    remaining = len(wins)
+    for wid in stale_ephemeral:
+        if remaining <= 1:
+            break
+        res = close_window_impl(wid, display=active_dpy, wait_ms=500)
+        if res.get("closed"):
+            closed_wids.append(wid)
+            remaining -= 1
+    return closed_wids
+
+
+def hibernate_idle_virtual_chrome(
+    display: str | None = None,
+    *,
+    idle_timeout_sec: float | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Gracefully shut down `:99` background Chrome after `idle_timeout_sec` (default 25 min) of inactivity.
+
+    Preserves `:99` Xtigervnc/Openbox (~35 MB RAM) and flushes SQLite Cookies cleanly (`exit_type="Normal"`),
+    freeing 100% of Chrome's multi-GB renderer & GPU memory until the next MCP browser call.
+    """
+    active_dpy = (display or SETTINGS.default_display or get_active_display()).strip()
+    if not is_virtual_display(active_dpy):
+        return {"ok": False, "hibernated": False, "skipped_reason": "not_virtual_display"}
+
+    threshold = (
+        SETTINGS.chrome_idle_hibernate_sec
+        if idle_timeout_sec is None
+        else float(idle_timeout_sec)
+    )
+    if not force:
+        if threshold <= 0.0:
+            return {"ok": True, "hibernated": False, "skipped_reason": "disabled"}
+        idle_sec = get_display_idle_seconds(active_dpy)
+        if idle_sec is None or idle_sec < threshold:
+            return {
+                "ok": True,
+                "hibernated": False,
+                "skipped_reason": "recently_active",
+                "idle_sec": idle_sec,
+            }
+        if has_active_crdownloads():
+            return {"ok": True, "hibernated": False, "skipped_reason": "active_download"}
+
+    profile_dir = SETTINGS.virtual_chrome_user_data_dir
+    if not _is_agent_chrome_running(profile_dir):
+        return {"ok": True, "hibernated": False, "skipped_reason": "chrome_not_running"}
+
+    with try_nonblocking_display_lock(active_dpy) as got_lock:
+        if not got_lock and not force:
+            return {"ok": True, "hibernated": False, "skipped_reason": "display_lock_busy"}
+
+        if not force:
+            idle_sec_recheck = get_display_idle_seconds(active_dpy)
+            if idle_sec_recheck is None or idle_sec_recheck < threshold:
+                return {
+                    "ok": True,
+                    "hibernated": False,
+                    "skipped_reason": "recently_active",
+                    "idle_sec": idle_sec_recheck,
+                }
+            if has_active_crdownloads():
+                return {"ok": True, "hibernated": False, "skipped_reason": "active_download"}
+
+        cmd_env = dict(os.environ)
+        cmd_env["DISPLAY"] = active_dpy
+        wmctrl_bin = shutil.which("wmctrl") or os.path.expanduser("~/.local/bin/wmctrl")
+        closed_windows = 0
+        if wmctrl_bin and os.path.exists(wmctrl_bin):
+            try:
+                raw = subprocess.check_output(
+                    [wmctrl_bin, "-l", "-x"],
+                    env=cmd_env,
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                )
+                for line in raw.splitlines():
+                    parts = line.split(None, 4)
+                    if len(parts) >= 3 and "google-chrome" in parts[2].lower():
+                        subprocess.run(
+                            [wmctrl_bin, "-i", "-c", parts[0]],
+                            env=cmd_env,
+                            check=False,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=2.0,
+                        )
+                        closed_windows += 1
+            except Exception:
+                pass
+
+        wait_deadline = time.monotonic() + 3.0
+        while time.monotonic() < wait_deadline:
+            if not _is_agent_chrome_running(profile_dir):
+                break
+            time.sleep(0.12)
+
+        if _is_agent_chrome_running(profile_dir):
+            subprocess.run(
+                ["pkill", "-TERM", "-u", str(os.getuid()), "-f", "--", f"--user-data-dir={profile_dir}"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            term_deadline = time.monotonic() + 2.5
+            while time.monotonic() < term_deadline:
+                if not _is_agent_chrome_running(profile_dir):
+                    break
+                time.sleep(0.1)
+
+        ensure_chrome_memory_saver_configured(profile_dir)
+        clear_display_window_tracking(active_dpy)
+        TELEMETRY.info(
+            "Hibernated idle virtual Chrome on DISPLAY=%s (closed_windows=%d, threshold=%.0fs)",
+            active_dpy,
+            closed_windows,
+            threshold,
+        )
+        return {
+            "ok": True,
+            "hibernated": True,
+            "display": active_dpy,
+            "closed_windows": closed_windows,
+        }
+
+
 def build_chrome_launch_command(
     chrome_bin: str,
     urls: list[str],
@@ -937,8 +1351,10 @@ def open_chrome_tabs_impl(
     window_title: str | None = None,
     new_window: bool | None = None,
     profile: str | None = None,
+    replace_tabs: bool | None = None,
 ) -> dict[str, Any]:
     active_dpy = get_active_display()
+    is_virt = is_virtual_display(active_dpy)
     resolved_profile: dict[str, Any] | None = None
     profile_dir_name: str | None = None
 
@@ -971,29 +1387,76 @@ def open_chrome_tabs_impl(
     chrome_wins = [
         w for w in wdata["windows"] if "google-chrome" in str(w.get("wm_class", "")).lower()
     ]
+    reaped_ephemeral_wids: list[int] = []
+    if is_virt and len(chrome_wins) > 1:
+        reaped_ephemeral_wids = reap_stale_ephemeral_chrome_windows(
+            active_dpy, chrome_wins=chrome_wins
+        )
+        if reaped_ephemeral_wids:
+            wdata = list_windows_data()
+            chrome_wins = [
+                w
+                for w in wdata["windows"]
+                if "google-chrome" in str(w.get("wm_class", "")).lower()
+            ]
+
     before_chrome_wids = {int(w["window_id"]) for w in chrome_wins}
     before_titles = {int(w["window_id"]): str(w.get("title", "")) for w in chrome_wins}
     before_active = wdata["active_window_id"]
     had_existing_chrome = bool(chrome_wins)
 
-    target_wid: int | None = window_id
-    effective_new_window = bool(new_window) if new_window is not None else False
-    known_profile_wid: int | None = None
+    if is_virt and not had_existing_chrome:
+        ensure_chrome_memory_saver_configured(SETTINGS.virtual_chrome_user_data_dir)
 
-    if resolved_profile is not None and target_wid is None and not effective_new_window:
-        other_claims = get_other_claimed_windows(active_dpy)
-        recorded = get_recorded_window_profiles(active_dpy, live_wids=before_chrome_wids)
-        matching_wids = [
-            wid
-            for wid, meta in recorded.items()
-            if meta.get("directory") == profile_dir_name and wid not in other_claims
+    other_claims = get_other_claimed_windows(active_dpy)
+    recorded = get_recorded_window_profiles(active_dpy, live_wids=before_chrome_wids)
+
+    target_wid: int | None = window_id
+    requested_new_window = bool(new_window) if new_window is not None else False
+    effective_new_window = requested_new_window
+    suppressed_new_window = False
+    spawned_for_concurrency = False
+    closed_duplicate_wids: list[int] = []
+
+    if resolved_profile is not None and target_wid is None:
+        all_profile_wids = [
+            wid for wid, meta in recorded.items() if meta.get("directory") == profile_dir_name
         ]
+        matching_wids = [wid for wid in all_profile_wids if wid not in other_claims]
         if matching_wids:
             pinned_wid = get_pinned_window(active_dpy)
-            known_profile_wid = (
-                pinned_wid if pinned_wid in matching_wids else matching_wids[-1]
-            )
-            target_wid = known_profile_wid
+            target_wid = pinned_wid if pinned_wid in matching_wids else matching_wids[-1]
+            if effective_new_window and SETTINGS.single_window_per_profile:
+                effective_new_window = False
+                suppressed_new_window = True
+            # Automatically close extra unclaimed duplicate windows of this exact same profile on :99
+            if is_virt and SETTINGS.single_window_per_profile and len(matching_wids) > 1:
+                for dup_wid in matching_wids:
+                    if dup_wid != target_wid:
+                        cres = close_window_impl(dup_wid, display=active_dpy, wait_ms=450)
+                        if cres.get("closed"):
+                            closed_duplicate_wids.append(dup_wid)
+                            before_chrome_wids.discard(dup_wid)
+        elif all_profile_wids and not effective_new_window:
+            # All open windows of this profile are actively claimed by OTHER live sessions -> isolate in temporary window
+            effective_new_window = True
+            spawned_for_concurrency = True
+
+    if effective_new_window and resolved_profile is None and target_wid is None:
+        if SETTINGS.single_window_per_profile and chrome_wins:
+            unclaimed = [w for w in chrome_wins if int(w["window_id"]) not in other_claims]
+            if unclaimed:
+                pinned_wid = get_pinned_window(active_dpy)
+                unclaimed_ids = {int(w["window_id"]) for w in unclaimed}
+                target_wid = (
+                    pinned_wid
+                    if pinned_wid in unclaimed_ids
+                    else _pick_preferred_chrome_window(unclaimed)
+                )
+                effective_new_window = False
+                suppressed_new_window = True
+            else:
+                spawned_for_concurrency = True
 
     if effective_new_window:
         target_wid = None
@@ -1005,7 +1468,6 @@ def open_chrome_tabs_impl(
                     break
 
         if target_wid is None and chrome_wins:
-            other_claims = get_other_claimed_windows(active_dpy)
             pinned_wid = get_pinned_window(active_dpy)
             if pinned_wid in before_chrome_wids and pinned_wid not in other_claims:
                 target_wid = pinned_wid
@@ -1014,14 +1476,43 @@ def open_chrome_tabs_impl(
                 if unclaimed:
                     target_wid = _pick_preferred_chrome_window(unclaimed)
                 elif new_window is None:
-                    # All existing Chrome windows belong to OTHER live conversation PIDs -> auto-spawn new window!
+                    # All existing Chrome windows belong to OTHER live conversation PIDs -> auto-spawn temporary window!
                     effective_new_window = True
+                    spawned_for_concurrency = True
                     target_wid = None
                 else:
                     target_wid = _pick_preferred_chrome_window(chrome_wins)
 
+    # Atomic Window Rotation: replace stale (>10 min idle) or `replace_tabs=True` window on `:99`
+    # by opening a clean window of the same profile first, then gracefully closing the bloated old window!
+    rotate_old_wid: int | None = None
+    if (
+        is_virt
+        and target_wid is not None
+        and not effective_new_window
+        and target_wid not in other_claims
+    ):
+        win_idle_sec = get_window_idle_seconds(target_wid, active_dpy)
+        want_rotate = (replace_tabs is True) or (
+            replace_tabs is None
+            and SETTINGS.stale_window_rotate_sec > 0.0
+            and win_idle_sec is not None
+            and win_idle_sec >= SETTINGS.stale_window_rotate_sec
+        )
+        if want_rotate:
+            rec_meta = recorded.get(target_wid)
+            rot_dir = profile_dir_name or (rec_meta.get("directory") if rec_meta else None)
+            avail_profiles = wdata.get("chrome_profiles") or list_chrome_profiles(active_dpy)
+            if rot_dir or len(avail_profiles) <= 1:
+                if profile_dir_name is None and rot_dir:
+                    profile_dir_name = rot_dir
+                    resolved_profile = resolve_chrome_profile(rot_dir, display=active_dpy)
+                rotate_old_wid = target_wid
+                effective_new_window = True
+                target_wid = None
+
     before_demands: dict[int, bool] = {}
-    if resolved_profile is not None and target_wid is None:
+    if resolved_profile is not None and target_wid is None and not effective_new_window:
         before_demands = {wid: _window_demands_attention(wid) for wid in before_chrome_wids}
 
     if target_wid is not None and not effective_new_window:
@@ -1090,10 +1581,22 @@ def open_chrome_tabs_impl(
     elif wait_ms > 0:
         time.sleep(min(8.0, wait_ms / 1000.0))
 
+    rotated_closed = False
+    if rotate_old_wid is not None:
+        if target_wid is not None and target_wid != rotate_old_wid:
+            cres = close_window_impl(rotate_old_wid, display=active_dpy, wait_ms=800)
+            rotated_closed = bool(cres.get("closed"))
+        elif target_wid is None:
+            target_wid = rotate_old_wid
+
     if target_wid is not None:
         if resolved_profile is not None:
             record_window_profile(target_wid, resolved_profile, display=active_dpy)
         pin_session_window(target_wid, active_dpy)
+        if spawned_for_concurrency:
+            record_window_activity(target_wid, active_dpy, ephemeral=True)
+        elif rotate_old_wid is not None or not had_existing_chrome:
+            record_window_activity(target_wid, active_dpy, ephemeral=False)
 
     if activate:
         if target_wid is not None:
@@ -1104,13 +1607,21 @@ def open_chrome_tabs_impl(
         "ok": True,
         "action": "open_chrome_tabs",
         "display": active_dpy,
-        "isolated_profile": is_virtual_display(active_dpy),
-        "new_window": effective_new_window,
+        "isolated_profile": is_virt,
+        "new_window": effective_new_window and (rotate_old_wid is None),
         "opened_count": len(clean_urls),
         "target_window_id": target_wid,
         "pinned_window_id": get_pinned_window(active_dpy),
         "urls": clean_urls,
     }
+    if suppressed_new_window:
+        out_res["suppressed_new_window"] = True
+    if spawned_for_concurrency:
+        out_res["ephemeral_window"] = True
+    if rotate_old_wid is not None and rotated_closed:
+        out_res["rotated_old_window_id"] = rotate_old_wid
+    if reaped_ephemeral_wids or closed_duplicate_wids:
+        out_res["cleaned_window_ids"] = reaped_ephemeral_wids + closed_duplicate_wids
     if resolved_profile is not None:
         out_res["chrome_profile"] = resolved_profile["directory"]
         out_res["chrome_profile_name"] = resolved_profile["name"]

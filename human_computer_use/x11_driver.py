@@ -31,6 +31,9 @@ from .human_kinematics import (
     multi_click_gap_s,
     parse_key_chord,
     plan_inertial_scroll_strokes,
+    plan_micro_overshoot,
+    sample_glide_speed_factor,
+    sample_idle_breathing_drift,
 )
 from .logger import TELEMETRY
 
@@ -379,67 +382,164 @@ def resolve_xy(
     return resolve_xy_pure(x, y, sw, sh, COORD_STATE, coordinate_space=coordinate_space)
 
 
+def _play_trajectory_segment(
+    dpy: Any,
+    start_xy: tuple[int, int],
+    end_xy: tuple[int, int],
+    *,
+    sw: int,
+    sh: int,
+    pts: int,
+    base_speed: float,
+    sampled_speed: float,
+    jitter_amplitude: float,
+    straight: bool,
+) -> tuple[int, int]:
+    ctrl = get_controller(
+        num_points=pts,
+        jitter_amplitude=jitter_amplitude,
+        speed_factor=round(base_speed, 1),
+        straight=straight,
+    )
+    xy, dt = ctrl._generate_trajectory(
+        (float(start_xy[0]), float(start_xy[1])),
+        (float(end_xy[0]), float(end_xy[1])),
+    )
+    t_start = time.perf_counter()
+    cum_t = 0.0
+    last_px, last_py = start_xy
+
+    for i in range(1, len(xy)):
+        if (i & 7) == 0:
+            check_failsafe()
+        step_dt = float(dt[i]) / sampled_speed if dt[i] > 0 else 0.0
+        cum_t += step_dt
+        rem = (t_start + cum_t) - time.perf_counter()
+        if rem > 0.0008:
+            time.sleep(rem)
+
+        px = max(3, min(sw - 3, int(round(float(xy[i, 0])))))
+        py = max(3, min(sh - 3, int(round(float(xy[i, 1])))))
+        if px != last_px or py != last_py:
+            xtest.fake_input(dpy, X.MotionNotify, x=px, y=py)
+            dpy.flush()
+            last_px, last_py = px, py
+    return last_px, last_py
+
+
 def xlib_glide(
     target_x: int,
     target_y: int,
     speed_factor: float = SETTINGS.default_speed_factor,
     jitter_amplitude: float = SETTINGS.default_jitter,
     straight: bool = False,
+    *,
+    allow_overshoot: bool = True,
 ) -> dict[str, Any]:
-    """Execute HumanMoveMouse trajectory via direct Xlib XTEST + monotonic deadline pacing."""
+    """Execute HumanMoveMouse trajectory via direct Xlib XTEST + velocity jitter & micro-overshoot."""
     check_failsafe()
     dpy = get_display()
     sw, sh = screen_size()
     sx, sy = pointer_pos()
-    dist = ((target_x - sx) ** 2 + (target_y - sy) ** 2) ** 0.5
+    tx = max(3, min(sw - 3, int(target_x)))
+    ty = max(3, min(sh - 3, int(target_y)))
+    dist = ((tx - sx) ** 2 + (ty - sy) ** 2) ** 0.5
 
     t0 = time.perf_counter()
     if dist <= 2.5:
-        xtest.fake_input(dpy, X.MotionNotify, x=int(target_x), y=int(target_y))
+        xtest.fake_input(dpy, X.MotionNotify, x=tx, y=ty)
         dpy.sync()
         return {
             "from": {"x": sx, "y": sy},
-            "to": {"x": target_x, "y": target_y},
+            "to": {"x": tx, "y": ty},
             "duration_ms": round((time.perf_counter() - t0) * 1000),
         }
 
     pts = 28 if dist < 180 else (42 if dist < 600 else 55)
-    eff_speed = max(0.3, float(speed_factor))
-    ctrl = get_controller(
-        num_points=pts,
-        jitter_amplitude=jitter_amplitude,
-        speed_factor=eff_speed,
-        straight=straight,
+    base_speed = max(0.35, float(speed_factor))
+    sampled_speed = sample_glide_speed_factor(base_speed)
+    overshoot = (
+        plan_micro_overshoot((sx, sy), (tx, ty), sw, sh)
+        if (allow_overshoot and not straight)
+        else None
     )
-    xy, dt = ctrl._generate_trajectory((float(sx), float(sy)), (float(target_x), float(target_y)))
 
-    t_start = time.perf_counter()
-    cum_t = 0.0
-    last_px, last_py = sx, sy
-
-    for i in range(1, len(xy)):
-        if (i & 7) == 0:
-            check_failsafe()
-        step_dt = float(dt[i]) / eff_speed if dt[i] > 0 else 0.0
-        cum_t += step_dt
-        rem = (t_start + cum_t) - time.perf_counter()
-        if rem > 0.0008:
-            time.sleep(rem)
-
-        px = max(2, min(sw - 2, int(round(float(xy[i, 0])))))
-        py = max(2, min(sh - 2, int(round(float(xy[i, 1])))))
-        if px != last_px or py != last_py:
-            xtest.fake_input(dpy, X.MotionNotify, x=px, y=py)
-            dpy.flush()
-            last_px, last_py = px, py
+    if overshoot is not None:
+        ox, oy = overshoot["overshoot_xy"]
+        _play_trajectory_segment(
+            dpy,
+            (sx, sy),
+            (ox, oy),
+            sw=sw,
+            sh=sh,
+            pts=pts,
+            base_speed=base_speed,
+            sampled_speed=sampled_speed,
+            jitter_amplitude=jitter_amplitude,
+            straight=False,
+        )
+        dpy.flush()
+        check_failsafe()
+        time.sleep(overshoot["correction_pause_s"])
+        # Smooth 7-step corrective pull-back onto final target
+        corr_steps = 7
+        corr_step_s = lognormal_delay_s(38.0, sigma=0.20, min_ms=24.0, max_ms=56.0) / corr_steps
+        last_cx, last_cy = ox, oy
+        for step_i in range(1, corr_steps + 1):
+            u = step_i / corr_steps
+            eased = u * u * (3.0 - 2.0 * u)
+            cx = max(3, min(sw - 3, int(round(ox + (tx - ox) * eased))))
+            cy = max(3, min(sh - 3, int(round(oy + (ty - oy) * eased))))
+            if cx != last_cx or cy != last_cy:
+                xtest.fake_input(dpy, X.MotionNotify, x=cx, y=cy)
+                dpy.flush()
+                last_cx, last_cy = cx, cy
+            time.sleep(corr_step_s)
+    else:
+        _play_trajectory_segment(
+            dpy,
+            (sx, sy),
+            (tx, ty),
+            sw=sw,
+            sh=sh,
+            pts=pts,
+            base_speed=base_speed,
+            sampled_speed=sampled_speed,
+            jitter_amplitude=jitter_amplitude,
+            straight=straight,
+        )
 
     dpy.sync()
     fx, fy = pointer_pos()
-    return {
+    res_glide: dict[str, Any] = {
         "from": {"x": sx, "y": sy},
         "to": {"x": fx, "y": fy},
         "duration_ms": round((time.perf_counter() - t0) * 1000),
     }
+    if overshoot is not None:
+        res_glide["micro_overshoot_px"] = overshoot["overshoot_px"]
+    return res_glide
+
+
+def xlib_micro_drift() -> bool:
+    """Emit a subtle 1..3 px passive hand-rest drift during long reading waits (no clicks)."""
+    check_failsafe()
+    dpy = get_display()
+    sw, sh = screen_size()
+    cx, cy = pointer_pos()
+    target = sample_idle_breathing_drift(cx, cy, sw, sh)
+    if target is None:
+        return False
+    nx, ny = target
+    mx = max(4, min(sw - 4, round((cx + nx) * 0.5)))
+    my = max(4, min(sh - 4, round((cy + ny) * 0.5)))
+    if mx != cx or my != cy:
+        xtest.fake_input(dpy, X.MotionNotify, x=mx, y=my)
+        dpy.flush()
+        time.sleep(lognormal_delay_s(14.0, sigma=0.20, min_ms=8.0, max_ms=24.0))
+    xtest.fake_input(dpy, X.MotionNotify, x=nx, y=ny)
+    dpy.sync()
+    return True
 
 
 def xlib_button_click(button: str = "left", clicks: int = 1) -> None:
@@ -519,6 +619,53 @@ def xlib_key_chord(chord: str) -> bool:
     return True
 
 
+def xlib_type_ascii_char(ch: str) -> bool:
+    """Emit a single printable ASCII character (`0x20..0x7E`) via XTEST with accurate Shift & human dwell."""
+    if len(ch) != 1:
+        return False
+    code = ord(ch)
+    if code < 0x20 or code > 0x7E:
+        return False
+    dpy = get_display()
+    kc = dpy.keysym_to_keycode(code)
+    if not kc:
+        return False
+    unshifted = dpy.keycode_to_keysym(kc, 0)
+    shifted = dpy.keycode_to_keysym(kc, 1)
+    needs_shift = (code != unshifted) and (code == shifted)
+    if code != unshifted and not needs_shift:
+        return False
+
+    shift_kc = 0
+    if needs_shift:
+        shift_ks = XK.string_to_keysym("Shift_L")
+        shift_kc = dpy.keysym_to_keycode(shift_ks) if shift_ks else 0
+        if not shift_kc:
+            return False
+
+    timings = chord_timing_profile_s()
+    try:
+        if shift_kc:
+            xtest.fake_input(dpy, X.KeyPress, shift_kc)
+            dpy.sync()
+            time.sleep(timings["modifier_lead_s"])
+        xtest.fake_input(dpy, X.KeyPress, kc)
+        dpy.sync()
+        time.sleep(lognormal_delay_s(38.0, sigma=0.26, min_ms=20.0, max_ms=78.0))
+        xtest.fake_input(dpy, X.KeyRelease, kc)
+        dpy.sync()
+        if shift_kc:
+            time.sleep(timings["modifier_trail_s"])
+    finally:
+        if shift_kc:
+            try:
+                xtest.fake_input(dpy, X.KeyRelease, shift_kc)
+                dpy.sync()
+            except Exception:
+                pass
+    return True
+
+
 def xlib_drag(
     sx: int,
     sy: int,
@@ -540,6 +687,7 @@ def xlib_drag(
             ey,
             speed_factor=max(0.5, speed_factor * 0.85),
             jitter_amplitude=jitter_amplitude,
+            allow_overshoot=False,
         )
         time.sleep(lognormal_delay_s(58.0, sigma=0.28, min_ms=32.0, max_ms=110.0))
     finally:

@@ -275,20 +275,24 @@ def resolve_grid_choice_to_region(
     weighted_r = 0.0
     weighted_c = 0.0
     neigh_mass = 0.0
-    for dr in (-1, 0, 1):
-        for dc in (-1, 0, 1):
+    wide_mass = 0.0
+    for dr in (-2, -1, 0, 1, 2):
+        for dc in (-2, -1, 0, 1, 2):
             nr, nc = win_r + dr, win_c + dc
             if 0 <= nr < grid_size and 0 <= nc < grid_size:
                 p = max(0.0, float(probs.get(cell_id_for_rc(nr, nc), 0.0)))
                 if p > 0.0:
-                    weighted_r += p * (nr + 0.5)
-                    weighted_c += p * (nc + 0.5)
-                    neigh_mass += p
+                    wide_mass += p
+                    if abs(dr) <= 1 and abs(dc) <= 1:
+                        weighted_r += p * (nr + 0.5)
+                        weighted_c += p * (nc + 0.5)
+                        neigh_mass += p
 
     if neigh_mass > 1e-6:
         center_r_f = weighted_r / neigh_mass
         center_c_f = weighted_c / neigh_mass
-        eff_conf = max(float(raw_confidence), min(1.0, neigh_mass))
+        # Large cards/input boxes in Pass-2 often span 4x4..5x5 cells: rescue diluted interior mass safely
+        eff_conf = max(float(raw_confidence), min(1.0, neigh_mass), min(0.92, wide_mass * 0.88))
     else:
         center_r_f = win_r + 0.5
         center_c_f = win_c + 0.5
@@ -324,14 +328,145 @@ def resolve_grid_choice_to_region(
     }
 
 
+def cell_id_for_xy(
+    x: int | float,
+    y: int | float,
+    desktop_w: int,
+    desktop_h: int,
+    grid_size: int = 15,
+) -> str:
+    """Return `A1..O15` grid cell containing native desktop pixel `(x, y)`."""
+    g = max(4, min(15, int(grid_size)))
+    col = max(0, min(g - 1, int((float(x) / max(1.0, float(desktop_w))) * g)))
+    row = max(0, min(g - 1, int((float(y) / max(1.0, float(desktop_h))) * g)))
+    return cell_id_for_rc(row, col)
+
+
+_GENERIC_UI_ANCHOR_STOPWORDS = frozenset(
+    {
+        "按钮",
+        "图标",
+        "开关",
+        "输入框",
+        "编辑框",
+        "文本框",
+        "下拉",
+        "菜单",
+        "菜单项",
+        "导航栏",
+        "工具栏",
+        "标签页",
+        "卡片",
+        "缩略图",
+        "预览",
+        "预览框",
+        "区域",
+        "左侧",
+        "右侧",
+        "上方",
+        "下方",
+        "顶部",
+        "底部",
+        "中间",
+        "最左",
+        "最右",
+        "第一",
+        "第二",
+        "圆形",
+        "黑色",
+        "白色",
+        "蓝色",
+        "红色",
+        "点击",
+        "选择",
+        "包含",
+        "或者",
+    }
+)
+
+
+def find_ocr_spatial_anchors(
+    description: str,
+    dom_elements: list[Any] | None,
+    *,
+    desktop_w: int,
+    desktop_h: int,
+    grid_size: int = 15,
+    max_anchors: int = 3,
+) -> list[dict[str, Any]]:
+    """Find distinctive Screen OCR elements explicitly referenced inside `description`.
+
+    Enables L2 visual grid grounding to locate tiny adjacent icons (e.g. a play button `▶` next
+    to `S13_FD` or a toggle switch right of `定时发布`) even when downscaled Pass-1 text is small.
+    """
+    if not description or not dom_elements:
+        return []
+    desc_norm = re.sub(r"\s+", "", description.lower())
+    if len(desc_norm) < 2:
+        return []
+
+    scored: list[tuple[float, dict[str, Any]]] = []
+    seen_keys: set[tuple[str, int, int]] = set()
+    for el in dom_elements:
+        raw_txt = str(getattr(el, "text", "") or "").strip()
+        if len(raw_txt) < 2:
+            continue
+        clean_txt = re.sub(r"^[\s•·|/:：()（）【】\[\]]+|[\s•·|/:：()（）【】\[\]]+$", "", raw_txt)
+        norm_txt = re.sub(r"\s+", "", clean_txt.lower())
+        if len(norm_txt) < 2 or norm_txt in _GENERIC_UI_ANCHOR_STOPWORDS:
+            continue
+
+        matched_len = 0
+        if norm_txt in desc_norm:
+            matched_len = len(norm_txt)
+        else:
+            for tok in re.findall(r"[a-z0-9_.-]{3,}|[\u4e00-\u9fff]{2,8}", norm_txt):
+                if tok not in _GENERIC_UI_ANCHOR_STOPWORDS and tok in desc_norm:
+                    matched_len = max(matched_len, len(tok))
+
+        if matched_len < 2:
+            continue
+
+        center = getattr(el, "center", None)
+        if not isinstance(center, dict):
+            continue
+        cx, cy = int(center.get("x", 0)), int(center.get("y", 0))
+        dedup_key = (norm_txt[:16], cx // 32, cy // 32)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+
+        has_ascii_id = bool(re.search(r"[a-z0-9_]{3,}", norm_txt))
+        score = float(matched_len) + (3.0 if has_ascii_id else 0.0) - 0.015 * max(0, len(norm_txt) - matched_len)
+        scored.append(
+            (
+                score,
+                {
+                    "id": getattr(el, "id", None),
+                    "text": clean_txt[:36],
+                    "center": {"x": cx, "y": cy},
+                    "cell": cell_id_for_xy(cx, cy, desktop_w, desktop_h, grid_size),
+                    "specificity": matched_len,
+                },
+            )
+        )
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in scored[: max(1, int(max_anchors))]]
+
+
 def compute_grid_pass2_crop_window(
     desktop_w: int,
     desktop_h: int,
     coarse_center: dict[str, int],
     grid_size: int = 15,
-    span_cells: float = 3.4,
+    span_cells: float = 4.8,
 ) -> tuple[int, int, int, int]:
-    """Compute a native-resolution Pass-2 crop window `(x0, y0, x1, y1)` around a coarse cell hit."""
+    """Compute a native-resolution Pass-2 crop window `(x0, y0, x1, y1)` around a coarse cell hit.
+
+    Defaults to `span_cells=4.8` (~820x510 on 2560x1600) so external text labels and card borders
+    remain visible around large input boxes/thumbnails while preserving ~5-8px sub-cell precision.
+    """
     cell_w = desktop_w / max(4, grid_size)
     cell_h = desktop_h / max(4, grid_size)
     cw = min(desktop_w, max(360, round(cell_w * span_cells)))
@@ -915,6 +1050,7 @@ class GeminiDecisionClient:
         min_visible_prob: float | None = None,
         min_confidence: float | None = None,
         semantic_synonyms: bool = True,
+        dom_elements: list[Any] | None = None,
     ) -> dict[str, Any]:
         """Locate 1..N unlabeled icons / blank input boxes via 15x15 visual grid `choice`."""
         desktop_w, desktop_h = pil_img.size
@@ -963,6 +1099,7 @@ class GeminiDecisionClient:
                 "criteria": ch_spec["criteria"],
             }
 
+        target_anchors: dict[int, list[dict[str, Any]]] = {}
         for idx, raw_t in enumerate(targets):
             tid = str(raw_t.get("id") or f"target_{idx}").strip()
             desc = str(raw_t.get("description") or tid).strip()
@@ -973,6 +1110,21 @@ class GeminiDecisionClient:
                 if (semantic_synonyms and not strict_flag)
                 else ""
             )
+            anchors = find_ocr_spatial_anchors(
+                desc,
+                dom_elements,
+                desktop_w=desktop_w,
+                desktop_h=desktop_h,
+                grid_size=g_size,
+            )
+            target_anchors[idx] = anchors
+            anchor_hint = ""
+            if anchors:
+                anc_parts = [
+                    f'"{a["text"]}" at cell {a["cell"]} @({a["center"]["x"]},{a["center"]["y"]})'
+                    for a in anchors
+                ]
+                anchor_hint = f" [Screen OCR anchor hint: {'; '.join(anc_parts)}]"
             click_spot = (
                 "the center of the editable blank/text input box area (NOT the external static label)"
                 if act_kind == "fill"
@@ -981,14 +1133,14 @@ class GeminiDecisionClient:
             questions[f"t{idx}_vis"] = {
                 "type": "noul",
                 "instructions": (
-                    f"Is `{desc}`{syn_note} currently visible and actionable on this screen?"
+                    f"Is `{desc}`{syn_note} currently visible and actionable on this screen?{anchor_hint}"
                 ),
             }
             questions[f"t{idx}_cell"] = {
                 "type": "choice",
                 "instructions": (
                     f"Which grid cell (`A1`..`{_ROW_LETTERS[g_size - 1]}{g_size}`) contains "
-                    f"{click_spot} for `{desc}`{syn_note}? Select `__not_visible__` if absent."
+                    f"{click_spot} for `{desc}`{syn_note}?{anchor_hint} Select `__not_visible__` if absent."
                 ),
                 "criteria": grid_criteria,
             }
@@ -1059,6 +1211,36 @@ class GeminiDecisionClient:
                 desktop_h=desktop_h,
             )
 
+            anchors_for_t = target_anchors.get(idx) or []
+            primary_anchor = anchors_for_t[0] if anchors_for_t else None
+
+            # Anchor-guided rescue: if tiny adjacent icon (e.g. `▶` next to `S13_FD`) was blurry on full-screen
+            # Pass-1 (`coarse is None` or borderline `vis_prob`), seed coarse center from distinctive OCR anchor!
+            anchor_seeded = False
+            if (
+                not safety_blocked
+                and do_pass2
+                and primary_anchor is not None
+                and int(primary_anchor.get("specificity", 0)) >= 3
+                and (coarse is None or vis_prob < vis_thresh)
+                and vis_prob >= 0.18
+            ):
+                ac = primary_anchor["center"]
+                coarse = {
+                    "cell": primary_anchor["cell"],
+                    "confidence": 0.0,
+                    "raw_cell_confidence": 0.0,
+                    "center": {"x": ac["x"], "y": ac["y"]},
+                    "pixel_box": {
+                        "left": max(0, ac["x"] - 40),
+                        "top": max(0, ac["y"] - 24),
+                        "right": min(desktop_w, ac["x"] + 40),
+                        "bottom": min(desktop_h, ac["y"] + 24),
+                    },
+                    "normalized_box": {"left": 0.0, "top": 0.0, "right": 0.0, "bottom": 0.0},
+                }
+                anchor_seeded = True
+
             if coarse is None or safety_blocked:
                 parsed_targets[tid] = {
                     "id": tid,
@@ -1079,7 +1261,7 @@ class GeminiDecisionClient:
             refined = False
 
             # Pass-2 native-resolution local crop 15x15 refinement (~5-8px precision)
-            if do_pass2 and vis_prob >= vis_thresh:
+            if do_pass2 and (vis_prob >= vis_thresh or anchor_seeded):
                 x0, y0, x1, y1 = compute_grid_pass2_crop_window(
                     desktop_w,
                     desktop_h,
@@ -1099,6 +1281,22 @@ class GeminiDecisionClient:
                     if act_kind == "fill"
                     else "the exact center of the clickable UI control/icon"
                 )
+                p2_questions: dict[str, dict[str, Any]] = {
+                    "fine_cell": {
+                        "type": "choice",
+                        "instructions": (
+                            f"Select the exact grid cell containing {click_spot} for `{desc}`."
+                        ),
+                        "criteria": build_grid_criteria(g_size, include_not_visible=True),
+                    }
+                }
+                if anchor_seeded:
+                    p2_questions["fine_vis"] = {
+                        "type": "noul",
+                        "instructions": (
+                            f"In this zoomed native-resolution crop, is `{desc}` clearly visible and clickable?"
+                        ),
+                    }
                 try:
                     p2_resp = self.query_decisions(
                         input_data=[
@@ -1111,22 +1309,16 @@ class GeminiDecisionClient:
                                 ),
                             },
                         ],
-                        questions={
-                            "fine_cell": {
-                                "type": "choice",
-                                "instructions": (
-                                    f"Select the exact grid cell containing {click_spot} for `{desc}`."
-                                ),
-                                "criteria": build_grid_criteria(
-                                    g_size, include_not_visible=True
-                                ),
-                            }
-                        },
+                        questions=p2_questions,
                         tier="L2_grid_p2",
                     )
                     l2_calls += 1
                     total_ms += int(p2_resp["_latency_ms"])
                     total_in_toks += int(p2_resp["usage"]["input_tokens"])
+
+                    if anchor_seeded and "fine_vis" in p2_resp["answers"]:
+                        fine_vis = float((p2_resp["answers"].get("fine_vis") or {}).get("noul", 0.0))
+                        vis_prob = max(vis_prob, fine_vis)
 
                     f_ans = p2_resp["answers"].get("fine_cell") or {}
                     fine = resolve_grid_choice_to_region(
@@ -1142,10 +1334,57 @@ class GeminiDecisionClient:
                         desktop_h=desktop_h,
                     )
                     if fine is not None:
-                        best = fine
-                        refined = True
+                        coarse_conf = float(coarse["confidence"])
+                        fine_conf = float(fine["confidence"])
+                        max_dx = (desktop_w / g_size) * 2.1
+                        max_dy = (desktop_h / g_size) * 2.1
+                        consistent_with_coarse = (
+                            not anchor_seeded
+                            and abs(fine["center"]["x"] - coarse["center"]["x"]) <= max_dx
+                            and abs(fine["center"]["y"] - coarse["center"]["y"]) <= max_dy
+                        )
+                        if consistent_with_coarse:
+                            # Coarse-Fine Synergy: keep Pass-2 refined center without losing Pass-1 global certainty
+                            # when large boxes/thumbnails dilute interior cell probabilities across many Pass-2 cells!
+                            synergy_conf = max(fine_conf, round(coarse_conf * 0.95, 4))
+                            fine = {**fine, "confidence": synergy_conf}
+                            best = fine
+                            refined = True
+                        elif anchor_seeded or fine_conf >= coarse_conf or fine_conf >= conf_thresh:
+                            best = fine
+                            refined = True
+                    elif anchor_seeded:
+                        parsed_targets[tid] = {
+                            "id": tid,
+                            "description": desc,
+                            "tier": "L2_grid_2pass",
+                            "visible": False,
+                            "visible_prob": round(min(vis_prob, 0.4), 4),
+                            "confidence": 0.0,
+                            "actionable": False,
+                            "refined_zoom": True,
+                            "center": {"x": desktop_w // 2, "y": desktop_h // 2},
+                            "pixel_box": {"left": 0, "top": 0, "right": 0, "bottom": 0},
+                            "normalized_box": {"left": 0.0, "top": 0.0, "right": 0.0, "bottom": 0.0},
+                        }
+                        continue
                 except Exception as exc:
                     self.telemetry.warning("L2 Pass-2 grid refinement skipped for %s: %s", tid, exc)
+                    if anchor_seeded:
+                        parsed_targets[tid] = {
+                            "id": tid,
+                            "description": desc,
+                            "tier": "L2_grid",
+                            "visible": False,
+                            "visible_prob": round(min(vis_prob, 0.4), 4),
+                            "confidence": 0.0,
+                            "actionable": False,
+                            "refined_zoom": False,
+                            "center": {"x": desktop_w // 2, "y": desktop_h // 2},
+                            "pixel_box": {"left": 0, "top": 0, "right": 0, "bottom": 0},
+                            "normalized_box": {"left": 0.0, "top": 0.0, "right": 0.0, "bottom": 0.0},
+                        }
+                        continue
 
             conf = float(best["confidence"])
             is_ready = (vis_prob >= vis_thresh) and (conf >= conf_thresh)
@@ -1341,6 +1580,7 @@ class GeminiDecisionClient:
                 min_visible_prob=min_visible_prob,
                 min_confidence=min_box_confidence,
                 semantic_synonyms=semantic_synonyms,
+                dom_elements=getattr(snap, "elements", None) if snap is not None else None,
             )
             l2_calls += int(l2_res["l2_calls"])
             total_ms += int(l2_res["latency_ms"])

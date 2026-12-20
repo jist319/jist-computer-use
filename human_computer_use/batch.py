@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import random
 import time
 from typing import Any
@@ -11,6 +12,8 @@ from .config import SETTINGS
 from .desktop_ops import (
     activate_window_impl,
     add_hashtags_impl,
+    close_chrome_tab_impl,
+    close_window_impl,
     ensure_pinned_window_focused,
     open_chrome_tabs_impl,
     press_key_impl,
@@ -18,7 +21,12 @@ from .desktop_ops import (
     switch_chrome_tab_impl,
     type_text_impl,
 )
-from .human_kinematics import aim_settle_delay_s, jitter_target_point, saccade_step_pause_s
+from .human_kinematics import (
+    aim_settle_delay_s,
+    human_reading_wait_ms,
+    jitter_target_point,
+    saccade_step_pause_s,
+)
 from .logger import TELEMETRY, TelemetryLogger
 from .smart_flow import (
     _invoke_hashtags_compat,
@@ -74,7 +82,16 @@ def execute_batch_steps(
                     window_title=step.get("window_title"),
                     new_window=step.get("new_window"),
                     profile=step.get("profile"),
+                    replace_tabs=step.get("replace_tabs"),
                 )
+            elif act in ("close_window", "close_chrome_window"):
+                r = close_window_impl(
+                    window_id=step.get("window_id"),
+                    only_ephemeral=bool(step.get("only_ephemeral", False)),
+                    wait_ms=int(step.get("wait_ms", 900)),
+                )
+            elif act in ("close_tab", "close_chrome_tab"):
+                r = close_chrome_tab_impl(count=int(step.get("count", 1)))
             elif act in ("switch_tab", "switch_chrome_tab"):
                 r = switch_chrome_tab_impl(
                     tab_index=step.get("tab_index"),
@@ -200,7 +217,7 @@ def execute_batch_steps(
                     raw_txt = raw_txt.rstrip(" \t\r\n\u3000") + " "
                 r = type_text_impl(
                     text=raw_txt,
-                    method=step.get("method", "paste"),
+                    method=step.get("method", "auto"),
                     clear_first=bool(step.get("clear_first", False)),
                     press_enter=press_ent,
                 )
@@ -222,7 +239,16 @@ def execute_batch_steps(
                     wait_for_dialog_ms=int(step.get("wait_for_dialog_ms", 2500)),
                 )
             elif act == "wait":
-                ms = max(10, min(15000, int(step.get("ms", 500))))
+                req_ms = max(10, min(20000, int(step.get("ms", 500))))
+                use_jitter = bool(step.get("jitter", True))
+                ms = human_reading_wait_ms(req_ms, jitter=use_jitter)
+                if ms >= 2000 and use_jitter and "PYTEST_CURRENT_TEST" not in os.environ:
+                    try:
+                        from .x11_driver import xlib_micro_drift
+
+                        xlib_micro_drift()
+                    except Exception:
+                        pass
                 if ms >= 1500:
                     with yield_display_lock(
                         get_active_display(),
@@ -231,7 +257,7 @@ def execute_batch_steps(
                         time.sleep(ms / 1000.0)
                 else:
                     time.sleep(ms / 1000.0)
-                r = {"ok": True, "action": "wait", "ms": ms}
+                r = {"ok": True, "action": "wait", "ms": ms, "requested_ms": req_ms}
             else:
                 r = {"ok": False, "action": act, "error": f"Unknown batch action: {act}"}
         except Exception as exc:

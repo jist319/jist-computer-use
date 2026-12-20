@@ -94,7 +94,7 @@ class Settings:
     redact_text: bool = False
     save_error_screenshots: bool = True
     max_error_screenshots: int = 30
-    default_speed_factor: float = 2.6
+    default_speed_factor: float = 1.9
     default_jitter: float = 0.3
     gemini_base_url: str = "https://generativelanguage.googleapis.com"
     gemini_decision_model: str = "gemini-decision-2"
@@ -115,6 +115,10 @@ class Settings:
         "--ozone-platform=x11 --use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist"
     )
     display_lock_timeout_sec: float = 120.0
+    window_claim_ttl_sec: float = 180.0
+    single_window_per_profile: bool = True
+    stale_window_rotate_sec: float = 600.0
+    chrome_idle_hibernate_sec: float = 1500.0
     lock_dir: Path | None = None
 
     @property
@@ -192,7 +196,7 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
         redact_text=_env_bool("HCU_REDACT_TEXT", False),
         save_error_screenshots=_env_bool("HCU_SAVE_ERROR_SCREENSHOTS", True),
         max_error_screenshots=_env_int("HCU_MAX_ERROR_SCREENSHOTS", 30),
-        default_speed_factor=_env_float("HCU_DEFAULT_SPEED_FACTOR", 2.6, minimum=0.3),
+        default_speed_factor=_env_float("HCU_DEFAULT_SPEED_FACTOR", 1.9, minimum=0.3),
         default_jitter=_env_float("HCU_DEFAULT_JITTER", 0.3, minimum=0.0),
         gemini_base_url=raw_base_url.strip().rstrip("/"),
         gemini_decision_model=os.environ.get(
@@ -231,6 +235,10 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
         virtual_chrome_user_data_dir=chrome_user_data_dir,
         virtual_chrome_gpu_flags=chrome_gpu_flags,
         display_lock_timeout_sec=_env_float("HCU_DISPLAY_LOCK_TIMEOUT_SEC", 120.0, minimum=1.0),
+        window_claim_ttl_sec=_env_float("HCU_CLAIM_TTL_SEC", 180.0, minimum=0.0),
+        single_window_per_profile=_env_bool("HCU_SINGLE_WINDOW_PER_PROFILE", True),
+        stale_window_rotate_sec=_env_float("HCU_STALE_WINDOW_ROTATE_SEC", 600.0, minimum=0.0),
+        chrome_idle_hibernate_sec=_env_float("HCU_CHROME_IDLE_HIBERNATE_SEC", 1500.0, minimum=0.0),
         lock_dir=lock_dir,
     )
 

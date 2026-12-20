@@ -37,6 +37,7 @@ class DisplayLockTimeoutError(TimeoutError):
 _PROCESS_LOCK = threading.RLock()
 _HELD_LOCKS: dict[str, dict[str, int]] = {}
 _PINNED_WINDOWS: dict[str, int] = {}
+_EPHEMERAL_WINDOWS: dict[str, set[int]] = {}
 _SAFE_KEY_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
@@ -68,6 +69,10 @@ def _lock_file_path(display: str, lock_dir: Path | None = None) -> Path:
 
 def _claims_file_path(display: str, lock_dir: Path | None = None) -> Path:
     return get_lock_dir(lock_dir) / f"claims_{_sanitize_display_key(display)}.json"
+
+
+def _activity_file_path(display: str, lock_dir: Path | None = None) -> Path:
+    return get_lock_dir(lock_dir) / f"activity_{_sanitize_display_key(display)}.json"
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -212,7 +217,63 @@ def yield_display_lock(
                 TELEMETRY.debug("on_reacquire hook error: %s", exc)
 
 
-def _read_live_claims(display: str, lock_dir: Path | None = None) -> dict[str, dict[str, Any]]:
+@contextmanager
+def try_nonblocking_display_lock(
+    display: str,
+    *,
+    lock_dir: Path | None = None,
+) -> Iterator[bool]:
+    """Attempt to acquire an exclusive non-blocking `flock` on `display` (for background GC/hibernation)."""
+    d_key = _sanitize_display_key(display)
+    lock_path = _lock_file_path(display, lock_dir=lock_dir)
+    fd = -1
+    acquired = False
+    with _PROCESS_LOCK:
+        existing = _HELD_LOCKS.get(d_key)
+        if existing is not None and existing["depth"] > 0:
+            yield False
+            return
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _HELD_LOCKS[d_key] = {"fd": fd, "depth": 1}
+            acquired = True
+        except (BlockingIOError, OSError):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            fd = -1
+
+    if not acquired:
+        yield False
+        return
+
+    try:
+        yield True
+    finally:
+        with _PROCESS_LOCK:
+            cur = _HELD_LOCKS.pop(d_key, None)
+            fd_to_close = cur["fd"] if cur is not None else fd
+            if fd_to_close >= 0:
+                try:
+                    fcntl.flock(fd_to_close, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd_to_close)
+                except OSError:
+                    pass
+
+
+def _read_live_claims(
+    display: str,
+    lock_dir: Path | None = None,
+    *,
+    claim_ttl_sec: float | None = None,
+    now: float | None = None,
+) -> dict[str, dict[str, Any]]:
     path = _claims_file_path(display, lock_dir=lock_dir)
     if not path.is_file():
         return {}
@@ -223,15 +284,28 @@ def _read_live_claims(display: str, lock_dir: Path | None = None) -> dict[str, d
     except Exception:
         return {}
 
+    eff_now = time.time() if now is None else float(now)
+    ttl = SETTINGS.window_claim_ttl_sec if claim_ttl_sec is None else float(claim_ttl_sec)
     alive: dict[str, dict[str, Any]] = {}
+    dirty = False
     for pid_str, info in raw.items():
         try:
             pid = int(pid_str)
             wid = int((info or {}).get("window_id", 0))
+            ts = float((info or {}).get("ts", 0.0))
         except (TypeError, ValueError):
+            dirty = True
             continue
-        if wid > 0 and is_pid_alive(pid):
-            alive[str(pid)] = {"window_id": wid, "ts": float((info or {}).get("ts", 0.0))}
+        if wid <= 0 or not is_pid_alive(pid):
+            dirty = True
+            continue
+        if ttl > 0.0 and ts > 0.0 and (eff_now - ts) > ttl:
+            dirty = True
+            continue
+        alive[str(pid)] = {"window_id": wid, "ts": ts}
+
+    if dirty:
+        _write_live_claims(display, alive, lock_dir=lock_dir)
     return alive
 
 
@@ -241,7 +315,7 @@ def _write_live_claims(
     lock_dir: Path | None = None,
 ) -> None:
     path = _claims_file_path(display, lock_dir=lock_dir)
-    tmp_path = path.with_suffix(".tmp")
+    tmp_path = path.with_suffix(f".{os.getpid()}.tmp")
     try:
         tmp_path.write_text(json.dumps(claims, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp_path, path)
@@ -249,19 +323,278 @@ def _write_live_claims(
         pass
 
 
+def _read_activity_state(display: str, lock_dir: Path | None = None) -> dict[str, Any]:
+    path = _activity_file_path(display, lock_dir=lock_dir)
+    if not path.is_file():
+        return {"last_active_ts": 0.0, "windows": {}}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {"last_active_ts": 0.0, "windows": {}}
+        wins = raw.get("windows")
+        if not isinstance(wins, dict):
+            raw["windows"] = {}
+        return raw
+    except Exception:
+        return {"last_active_ts": 0.0, "windows": {}}
+
+
+def _write_activity_state(
+    display: str,
+    state: dict[str, Any],
+    lock_dir: Path | None = None,
+) -> None:
+    path = _activity_file_path(display, lock_dir=lock_dir)
+    tmp_path = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_path, path)
+    except OSError:
+        pass
+
+
+def record_window_activity(
+    window_id: int,
+    display: str,
+    *,
+    ephemeral: bool | None = None,
+    owner_pid: int | None = None,
+    lock_dir: Path | None = None,
+    now: float | None = None,
+) -> None:
+    """Record per-window activity timestamp and optional `ephemeral` concurrency flag."""
+    if not window_id or int(window_id) <= 0:
+        return
+    d_key = (display or ":99").strip()
+    eff_now = time.time() if now is None else float(now)
+    eff_pid = os.getpid() if owner_pid is None else int(owner_pid)
+    wid = int(window_id)
+
+    if ephemeral is True and eff_pid == os.getpid():
+        with _PROCESS_LOCK:
+            _EPHEMERAL_WINDOWS.setdefault(d_key, set()).add(wid)
+    elif ephemeral is False and eff_pid == os.getpid():
+        with _PROCESS_LOCK:
+            if d_key in _EPHEMERAL_WINDOWS:
+                _EPHEMERAL_WINDOWS[d_key].discard(wid)
+
+    state = _read_activity_state(d_key, lock_dir=lock_dir)
+    state["last_active_ts"] = max(float(state.get("last_active_ts") or 0.0), eff_now)
+    wins = state.setdefault("windows", {})
+    entry = dict(wins.get(str(wid)) or {})
+    entry["last_used_ts"] = eff_now
+    entry["owner_pid"] = eff_pid
+    if ephemeral is not None:
+        entry["ephemeral"] = bool(ephemeral)
+    else:
+        entry.setdefault("ephemeral", False)
+    wins[str(wid)] = entry
+    _write_activity_state(d_key, state, lock_dir=lock_dir)
+
+
+def remove_window_activity(
+    window_id: int,
+    display: str,
+    *,
+    lock_dir: Path | None = None,
+) -> None:
+    d_key = (display or ":99").strip()
+    wid = int(window_id)
+    with _PROCESS_LOCK:
+        if d_key in _EPHEMERAL_WINDOWS:
+            _EPHEMERAL_WINDOWS[d_key].discard(wid)
+    state = _read_activity_state(d_key, lock_dir=lock_dir)
+    wins = state.get("windows")
+    if isinstance(wins, dict) and str(wid) in wins:
+        wins.pop(str(wid), None)
+        _write_activity_state(d_key, state, lock_dir=lock_dir)
+
+
+def get_window_idle_seconds(
+    window_id: int,
+    display: str,
+    *,
+    lock_dir: Path | None = None,
+    now: float | None = None,
+) -> float | None:
+    """Return seconds since `window_id` was last used, or `None` if never tracked."""
+    d_key = (display or ":99").strip()
+    state = _read_activity_state(d_key, lock_dir=lock_dir)
+    entry = (state.get("windows") or {}).get(str(int(window_id)))
+    if not isinstance(entry, dict):
+        return None
+    ts = float(entry.get("last_used_ts") or 0.0)
+    if ts <= 0.0:
+        return None
+    eff_now = time.time() if now is None else float(now)
+    return max(0.0, eff_now - ts)
+
+
+def is_window_ephemeral(
+    window_id: int,
+    display: str,
+    *,
+    lock_dir: Path | None = None,
+) -> bool:
+    d_key = (display or ":99").strip()
+    wid = int(window_id)
+    with _PROCESS_LOCK:
+        if wid in _EPHEMERAL_WINDOWS.get(d_key, set()):
+            return True
+    state = _read_activity_state(d_key, lock_dir=lock_dir)
+    entry = (state.get("windows") or {}).get(str(wid))
+    return bool(isinstance(entry, dict) and entry.get("ephemeral"))
+
+
+def get_stale_ephemeral_windows(
+    display: str,
+    *,
+    live_wids: set[int] | None = None,
+    claim_ttl_sec: float | None = None,
+    lock_dir: Path | None = None,
+    now: float | None = None,
+) -> list[int]:
+    """Return temporary concurrency windows whose owner session exited or went idle past `claim_ttl_sec`."""
+    d_key = (display or ":99").strip()
+    eff_now = time.time() if now is None else float(now)
+    ttl = SETTINGS.window_claim_ttl_sec if claim_ttl_sec is None else float(claim_ttl_sec)
+    active_claims = _read_live_claims(
+        d_key, lock_dir=lock_dir, claim_ttl_sec=ttl, now=eff_now
+    )
+    actively_claimed_wids = {int(info["window_id"]) for info in active_claims.values()}
+
+    state = _read_activity_state(d_key, lock_dir=lock_dir)
+    wins = state.get("windows") or {}
+    stale: list[int] = []
+    dirty = False
+
+    for wid_str in list(wins.keys()):
+        try:
+            wid = int(wid_str)
+        except (TypeError, ValueError):
+            wins.pop(wid_str, None)
+            dirty = True
+            continue
+        if live_wids is not None and wid not in live_wids:
+            wins.pop(wid_str, None)
+            dirty = True
+            continue
+        entry = wins.get(wid_str) or {}
+        if not entry.get("ephemeral"):
+            continue
+        if wid in actively_claimed_wids:
+            continue
+        owner_pid = int(entry.get("owner_pid") or 0)
+        last_ts = float(entry.get("last_used_ts") or 0.0)
+        owner_dead = owner_pid <= 0 or not is_pid_alive(owner_pid)
+        idle_expired = ttl > 0.0 and last_ts > 0.0 and (eff_now - last_ts) > ttl
+        if owner_dead or idle_expired:
+            stale.append(wid)
+
+    if dirty:
+        _write_activity_state(d_key, state, lock_dir=lock_dir)
+    return stale
+
+
+def pop_session_ephemeral_windows(display: str | None = None) -> list[tuple[str, int]]:
+    """Pop all ephemeral `(display, window_id)` entries spawned by this MCP process (for `atexit`)."""
+    out: list[tuple[str, int]] = []
+    with _PROCESS_LOCK:
+        if display is not None:
+            d_key = display.strip()
+            for wid in sorted(_EPHEMERAL_WINDOWS.pop(d_key, set())):
+                out.append((d_key, wid))
+        else:
+            for d_key, wids in list(_EPHEMERAL_WINDOWS.items()):
+                for wid in sorted(wids):
+                    out.append((d_key, wid))
+            _EPHEMERAL_WINDOWS.clear()
+    return out
+
+
+def touch_display_activity(
+    display: str,
+    *,
+    window_id: int | None = None,
+    lock_dir: Path | None = None,
+    now: float | None = None,
+) -> None:
+    """Refresh `display` global activity timestamp and renew this process's window claim TTL."""
+    d_key = (display or ":99").strip()
+    eff_now = time.time() if now is None else float(now)
+    pinned = window_id if window_id is not None else _PINNED_WINDOWS.get(d_key)
+
+    state = _read_activity_state(d_key, lock_dir=lock_dir)
+    state["last_active_ts"] = eff_now
+    state["last_active_pid"] = os.getpid()
+    if pinned and int(pinned) > 0:
+        wins = state.setdefault("windows", {})
+        entry = dict(wins.get(str(int(pinned))) or {})
+        entry["last_used_ts"] = eff_now
+        entry.setdefault("owner_pid", os.getpid())
+        entry.setdefault("ephemeral", False)
+        wins[str(int(pinned))] = entry
+    _write_activity_state(d_key, state, lock_dir=lock_dir)
+
+    my_wid = _PINNED_WINDOWS.get(d_key)
+    if my_wid and my_wid > 0:
+        claims = _read_live_claims(d_key, lock_dir=lock_dir, now=eff_now)
+        claims[str(os.getpid())] = {"window_id": int(my_wid), "ts": eff_now}
+        _write_live_claims(d_key, claims, lock_dir=lock_dir)
+
+
+def get_display_idle_seconds(
+    display: str,
+    *,
+    lock_dir: Path | None = None,
+    now: float | None = None,
+) -> float | None:
+    """Return seconds since any MCP session or takeover user last touched `display`."""
+    d_key = (display or ":99").strip()
+    state = _read_activity_state(d_key, lock_dir=lock_dir)
+    ts = float(state.get("last_active_ts") or 0.0)
+    if ts <= 0.0:
+        return None
+    eff_now = time.time() if now is None else float(now)
+    return max(0.0, eff_now - ts)
+
+
+def clear_display_window_tracking(
+    display: str,
+    *,
+    lock_dir: Path | None = None,
+    now: float | None = None,
+) -> None:
+    """Reset window claims and activity entries after `:99` Chrome hibernation/shutdown."""
+    d_key = (display or ":99").strip()
+    eff_now = time.time() if now is None else float(now)
+    with _PROCESS_LOCK:
+        _PINNED_WINDOWS.pop(d_key, None)
+        _EPHEMERAL_WINDOWS.pop(d_key, None)
+    _write_live_claims(d_key, {}, lock_dir=lock_dir)
+    state = _read_activity_state(d_key, lock_dir=lock_dir)
+    state["windows"] = {}
+    state["last_hibernated_ts"] = eff_now
+    _write_activity_state(d_key, state, lock_dir=lock_dir)
+
+
 def pin_session_window(
     window_id: int | None,
     display: str,
     *,
     pid: int | None = None,
+    ephemeral: bool | None = None,
     lock_dir: Path | None = None,
+    now: float | None = None,
 ) -> None:
     """Pin `window_id` to this MCP server process for `display` and publish live PID claim."""
     d_key = (display or ":99").strip()
     eff_pid = os.getpid() if pid is None else int(pid)
+    eff_now = time.time() if now is None else float(now)
     if not window_id:
-        _PINNED_WINDOWS.pop(d_key, None)
-        claims = _read_live_claims(d_key, lock_dir=lock_dir)
+        if eff_pid == os.getpid():
+            _PINNED_WINDOWS.pop(d_key, None)
+        claims = _read_live_claims(d_key, lock_dir=lock_dir, now=eff_now)
         if str(eff_pid) in claims:
             claims.pop(str(eff_pid), None)
             _write_live_claims(d_key, claims, lock_dir=lock_dir)
@@ -270,9 +603,17 @@ def pin_session_window(
     wid = int(window_id)
     if eff_pid == os.getpid():
         _PINNED_WINDOWS[d_key] = wid
-    claims = _read_live_claims(d_key, lock_dir=lock_dir)
-    claims[str(eff_pid)] = {"window_id": wid, "ts": time.time()}
+    claims = _read_live_claims(d_key, lock_dir=lock_dir, now=eff_now)
+    claims[str(eff_pid)] = {"window_id": wid, "ts": eff_now}
     _write_live_claims(d_key, claims, lock_dir=lock_dir)
+    record_window_activity(
+        wid,
+        d_key,
+        ephemeral=ephemeral,
+        owner_pid=eff_pid,
+        lock_dir=lock_dir,
+        now=eff_now,
+    )
 
 
 def get_pinned_window(display: str) -> int | None:
@@ -283,11 +624,18 @@ def get_other_claimed_windows(
     display: str,
     *,
     current_pid: int | None = None,
+    claim_ttl_sec: float | None = None,
     lock_dir: Path | None = None,
+    now: float | None = None,
 ) -> dict[int, int]:
-    """Return `{window_id: owner_pid}` for windows claimed by OTHER live MCP server PIDs."""
+    """Return `{window_id: owner_pid}` for windows actively claimed by OTHER live MCP server PIDs."""
     my_pid = os.getpid() if current_pid is None else int(current_pid)
-    claims = _read_live_claims(display, lock_dir=lock_dir)
+    claims = _read_live_claims(
+        display,
+        lock_dir=lock_dir,
+        claim_ttl_sec=claim_ttl_sec,
+        now=now,
+    )
     other: dict[int, int] = {}
     for pid_str, info in claims.items():
         pid = int(pid_str)

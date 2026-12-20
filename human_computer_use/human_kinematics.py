@@ -287,3 +287,115 @@ def plan_inertial_scroll_strokes(
         )
 
     return plan
+
+
+def sample_glide_speed_factor(
+    base_speed: float = 1.9,
+    rng: random.Random | None = None,
+) -> float:
+    """Sample per-glide human velocity multiplier around `base_speed` (±17% log-normal variance)."""
+    r = rng or random
+    base = max(0.35, float(base_speed))
+    z = r.gauss(0.0, 1.0)
+    sampled = base * math.exp(0.16 * z)
+    return round(max(0.35, max(base * 0.72, min(base * 1.32, sampled))), 4)
+
+
+def plan_micro_overshoot(
+    start_xy: tuple[int, int],
+    target_xy: tuple[int, int],
+    desktop_w: int,
+    desktop_h: int,
+    *,
+    probability: float = 0.22,
+    min_distance_px: float = 520.0,
+    rng: random.Random | None = None,
+) -> dict[str, Any] | None:
+    """Plan a physiological Two-Submovement micro-overshoot & pull-back for long ballistic glides."""
+    r = rng or random
+    sx, sy = int(start_xy[0]), int(start_xy[1])
+    tx, ty = int(target_xy[0]), int(target_xy[1])
+    dx = float(tx - sx)
+    dy = float(ty - sy)
+    dist = math.hypot(dx, dy)
+    if dist < min_distance_px or probability <= 0.0 or r.random() >= probability:
+        return None
+
+    angle = math.atan2(dy, dx) + r.uniform(-0.20, 0.20)
+    over_px = r.uniform(4.0, 10.0)
+    ox = round(tx + math.cos(angle) * over_px)
+    oy = round(ty + math.sin(angle) * over_px)
+    ox = max(4, min(desktop_w - 4, ox))
+    oy = max(4, min(desktop_h - 4, oy))
+    if ox == tx and oy == ty:
+        return None
+
+    pause_s = lognormal_delay_s(34.0, sigma=0.22, min_ms=22.0, max_ms=54.0, rng=r)
+    return {
+        "overshoot_xy": (ox, oy),
+        "overshoot_px": round(math.hypot(ox - tx, oy - ty), 2),
+        "correction_pause_s": pause_s,
+    }
+
+
+def human_reading_wait_ms(
+    requested_ms: int,
+    *,
+    jitter: bool = True,
+    rng: random.Random | None = None,
+) -> int:
+    """De-periodicize fixed playbook `wait` intervals (`>= 400ms`) into natural human reading cadence."""
+    base = max(10, min(30000, int(requested_ms)))
+    if not jitter or base < 400:
+        return base
+    r = rng or random
+    sampled_s = lognormal_delay_s(
+        base * 1.03,
+        sigma=0.16,
+        min_ms=base * 0.84,
+        max_ms=base * 1.36,
+        rng=r,
+    )
+    out_ms = round(sampled_s * 1000.0)
+    # ~10% chance of a natural "second-glance" reading pause to break periodic scraping FFT peaks
+    if r.random() < 0.10:
+        out_ms += r.randint(460, 1050)
+    return max(10, min(35000, out_ms))
+
+
+def sample_idle_breathing_drift(
+    cx: int,
+    cy: int,
+    desktop_w: int,
+    desktop_h: int,
+    *,
+    probability: float = 0.35,
+    rng: random.Random | None = None,
+) -> tuple[int, int] | None:
+    """Sample a 1..3 px passive hand-rest micro-drift during multi-second reading waits."""
+    r = rng or random
+    if probability <= 0.0 or r.random() >= probability:
+        return None
+    dx = r.choice((-3, -2, -1, 1, 2, 3))
+    dy = r.choice((-2, -1, 0, 1, 2))
+    nx = max(4, min(desktop_w - 4, int(cx) + dx))
+    ny = max(4, min(desktop_h - 4, int(cy) + dy))
+    if nx == cx and ny == cy:
+        return None
+    return nx, ny
+
+
+def keystroke_inter_char_delay_s(
+    prev_ch: str,
+    ch: str,
+    rng: random.Random | None = None,
+) -> float:
+    """Sample realistic burst inter-keystroke timing (fast same-hand alnum runs, slower transitions)."""
+    r = rng or random
+    if prev_ch and (
+        (prev_ch.islower() and ch.islower()) or (prev_ch.isdigit() and ch.isdigit())
+    ):
+        if prev_ch == ch:
+            return lognormal_delay_s(58.0, sigma=0.22, min_ms=34.0, max_ms=98.0, rng=r)
+        return lognormal_delay_s(44.0, sigma=0.30, min_ms=22.0, max_ms=92.0, rng=r)
+    return lognormal_delay_s(88.0, sigma=0.28, min_ms=48.0, max_ms=162.0, rng=r)

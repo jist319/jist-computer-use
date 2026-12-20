@@ -673,6 +673,28 @@ def _make_pill_content(icon_name: str, text: str) -> tuple[Gtk.Box, Gtk.Image, G
     return box, img, lbl
 
 
+def _touch_takeover_activity(display_name: str, now_ts: float) -> None:
+    """Refresh `:99` activity file during human PiP takeover so idle Chrome hibernation never interrupts the user."""
+    safe_key = "".join(c if (c.isalnum() or c in "_.-") else "_" for c in (display_name or ":99").strip())
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    base = Path(xdg) / "hcu" if (xdg and os.path.isdir(xdg)) else Path(f"/tmp/hcu_uid{os.getuid()}")
+    act_path = base / f"activity_{safe_key or '_default'}.json"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        state: dict = {}
+        if act_path.is_file():
+            loaded = json.loads(act_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                state = loaded
+        state["last_active_ts"] = float(now_ts)
+        state["last_takeover_ts"] = float(now_ts)
+        tmp_path = act_path.with_suffix(f".{os.getpid()}.tmp")
+        tmp_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_path, act_path)
+    except Exception:
+        pass
+
+
 class AgentPiPMonitor(Gtk.Window):
     def __init__(
         self,
@@ -1361,6 +1383,10 @@ class AgentPiPMonitor(Gtk.Window):
             return False
 
         if self._takeover_active:
+            now_wall = time.time()
+            if (now_wall - getattr(self, "_last_activity_touch_ts", 0.0)) >= 15.0:
+                self._last_activity_touch_ts = now_wall
+                _touch_takeover_activity(self.agent_display_name, now_wall)
             # Burst 120 FPS (8ms) while user moves/scrolls/types; relax to 30 FPS (33ms) when reading still
             if (time.monotonic() - self._last_user_input_ts) < 1.5:
                 self._schedule_timer(8)

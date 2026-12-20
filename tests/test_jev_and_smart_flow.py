@@ -824,3 +824,162 @@ def test_borderline_l2_grid_confidence_rescued_when_highly_visible(
     )
     assert res["ok"] is True
     assert len(hovered) == 1
+
+
+def test_l2_large_box_synergy_ocr_anchor_rescue_and_progress_wait(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify:
+    1) Pass-2 large-box probability dilution (`0.21`) no longer clobbers high-confidence (`0.88`) Pass-1 hit.
+    2) Distinctive OCR spatial anchor (`S13_FD`) injects cell hint into L2 and rescues tiny adjacent `▶` icon.
+    3) `wait_until_text_local` extends timeout dynamically while upload percentage (`18% -> 62%`) advances.
+    """
+    from human_computer_use.decision_client import find_ocr_spatial_anchors
+
+    settings = _make_test_settings(tmp_path)
+    tlog = TelemetryLogger(settings)
+
+    snap = _make_fake_snap(
+        [
+            {"text": "设置封面", "box": {"left": 180, "top": 520, "right": 280, "bottom": 556}},
+            {"text": "run_stage('S13_FD', batch=4)", "box": {"left": 310, "top": 1220, "right": 690, "bottom": 1252}},
+        ]
+    )
+    anchors = find_ocr_spatial_anchors(
+        "包含S13_FD的最下方代码单元格左侧的圆形黑色运行播放按钮",
+        snap.elements,
+        desktop_w=2560,
+        desktop_h=1600,
+        grid_size=15,
+    )
+    assert anchors and "S13_FD" in anchors[0]["text"]
+
+    # Case A: Large cover box where Pass-1 has 0.88 confidence at G3, and zoomed Pass-2 spreads
+    # probability across many interior blank cells (single cell raw_conf = 0.21)
+    def _large_box_handler(req: httpx2.Request) -> httpx2.Response:
+        body = json.loads(req.read().decode("utf-8"))
+        if "t0_cell" in body["questions"]:
+            assert "设置封面" in body["questions"]["t0_cell"]["instructions"]
+            return httpx2.Response(
+                200,
+                json={
+                    "answers": {
+                        "__safety_wall": {"type": "noul", "noul": 0.01, "confidence": 0.99},
+                        "t0_vis": {"type": "noul", "noul": 0.95, "confidence": 0.95},
+                        "t0_cell": {
+                            "type": "choice",
+                            "choice": "G3",
+                            "confidence": 0.88,
+                            "probabilities": {"G3": 0.88},
+                        },
+                    }
+                },
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "answers": {
+                    "fine_cell": {
+                        "type": "choice",
+                        "choice": "H8",
+                        "confidence": 0.21,
+                        "probabilities": {"H8": 0.21},
+                    }
+                }
+            },
+        )
+
+    client_box = GeminiDecisionClient(
+        settings=settings,
+        telemetry=tlog,
+        http_client=httpx2.Client(transport=httpx2.MockTransport(_large_box_handler)),
+    )
+    res_box = client_box.locate_targets_by_visual_grid(
+        PILImage.new("RGB", (2560, 1600)),
+        targets=[{"id": "cover", "description": "设置封面下方的视频封面预览缩略图框"}],
+        dom_elements=snap.elements,
+    )
+    t_cover = res_box["targets"]["cover"]
+    assert t_cover["actionable"] is True
+    assert t_cover["confidence"] >= 0.82
+
+    # Case B: Tiny adjacent `▶` icon blurry in Pass-1 (`vis_prob=0.32`, `__not_visible__`) rescued by OCR anchor Pass-2
+    def _tiny_icon_handler(req: httpx2.Request) -> httpx2.Response:
+        body = json.loads(req.read().decode("utf-8"))
+        if "t0_cell" in body["questions"]:
+            assert "S13_FD" in body["questions"]["t0_cell"]["instructions"]
+            return httpx2.Response(
+                200,
+                json={
+                    "answers": {
+                        "__safety_wall": {"type": "noul", "noul": 0.01, "confidence": 0.99},
+                        "t0_vis": {"type": "noul", "noul": 0.32, "confidence": 0.70},
+                        "t0_cell": {
+                            "type": "choice",
+                            "choice": "__not_visible__",
+                            "confidence": 0.55,
+                            "probabilities": {"__not_visible__": 0.55},
+                        },
+                    }
+                },
+            )
+        assert "fine_vis" in body["questions"]
+        return httpx2.Response(
+            200,
+            json={
+                "answers": {
+                    "fine_vis": {"type": "noul", "noul": 0.94, "confidence": 0.94},
+                    "fine_cell": {
+                        "type": "choice",
+                        "choice": "H4",
+                        "confidence": 0.89,
+                        "probabilities": {"H4": 0.89},
+                    },
+                }
+            },
+        )
+
+    client_icon = GeminiDecisionClient(
+        settings=settings,
+        telemetry=tlog,
+        http_client=httpx2.Client(transport=httpx2.MockTransport(_tiny_icon_handler)),
+    )
+    res_icon = client_icon.locate_targets_by_visual_grid(
+        PILImage.new("RGB", (2560, 1600)),
+        targets=[{"id": "play", "description": "包含S13_FD的最下方代码单元格左侧的圆形黑色运行播放按钮"}],
+        dom_elements=snap.elements,
+    )
+    t_play = res_icon["targets"]["play"]
+    assert t_play["actionable"] is True
+    assert t_play["visible_prob"] >= 0.90
+    assert t_play["confidence"] >= 0.85
+
+    # Case C: Progress-aware `wait_until_text_local` extends deadline when percentage climbs
+    fake_clock = {"t": 100.0}
+    frames_text = ["上传中 18%", "上传中 52%", "上传中 87%", "上传完成"]
+    poll_idx = {"i": 0}
+
+    def _fake_extract(_frame=None, **_kw):
+        idx = min(poll_idx["i"], len(frames_text) - 1)
+        poll_idx["i"] += 1
+        return _make_fake_snap(
+            [{"text": frames_text[idx], "box": {"left": 100, "top": 100, "right": 300, "bottom": 140}}]
+        )
+
+    monkeypatch.setattr(smart_flow, "extract_screen_dom", _fake_extract)
+    monkeypatch.setattr(smart_flow.time, "monotonic", lambda: fake_clock["t"])
+    monkeypatch.setattr(
+        smart_flow.time,
+        "sleep",
+        lambda s: fake_clock.__setitem__("t", fake_clock["t"] + max(0.22, s)),
+    )
+
+    w_res = smart_flow.wait_until_text_local(
+        any_of=["上传完成"],
+        timeout_ms=400,
+        poll_ms=250,
+        frame_provider=lambda: PILImage.new("RGB", (2560, 1600)),
+    )
+    assert w_res["ok"] is True
+    assert w_res["polls"] == 4
+    assert w_res.get("progress_extensions", 0) >= 1

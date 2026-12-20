@@ -201,3 +201,134 @@ def test_window_claims_prune_dead_pids_and_auto_new_window(tmp_path: Path, monke
     assert res["target_window_id"] == 202
     assert get_pinned_window(":99") == 202
     assert any("--new-window" in " ".join(c) for c in launched_cmds)
+
+
+def test_claim_ttl_expiry_and_single_window_atomic_rotation(tmp_path: Path, monkeypatch) -> None:
+    from human_computer_use import concurrency
+    from human_computer_use.concurrency import record_window_activity
+    from human_computer_use.desktop_ops import (
+        record_window_profile,
+        reap_stale_ephemeral_chrome_windows,
+    )
+
+    agent_dir = tmp_path / "chrome-agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "Local State").write_text(
+        '{"profile":{"info_cache":{"Default":{"name":"您的 Chrome"},"Profile 1":{"name":"A学长"}}}}',
+        encoding="utf-8",
+    )
+    lock_dir = tmp_path / "locks"
+    patched = replace(
+        desktop_ops.SETTINGS,
+        default_display=":99",
+        host_display=":1",
+        virtual_chrome_user_data_dir=agent_dir,
+        window_claim_ttl_sec=180.0,
+        single_window_per_profile=True,
+        stale_window_rotate_sec=600.0,
+        chrome_idle_hibernate_sec=1500.0,
+        lock_dir=lock_dir,
+    )
+    monkeypatch.setattr(desktop_ops, "SETTINGS", patched)
+    monkeypatch.setattr(x11_driver, "SETTINGS", patched)
+    monkeypatch.setattr(concurrency, "SETTINGS", patched)
+    monkeypatch.setenv("DISPLAY", ":99")
+
+    now = time.time()
+    # 1) Stale claim (>180s ago) by live PID 1 must expire automatically so window 101 is reusable
+    pin_session_window(101, ":99", pid=1, lock_dir=lock_dir, now=now - 240.0)
+    assert get_other_claimed_windows(":99", lock_dir=lock_dir, now=now) == {}
+
+    record_window_profile(101, {"directory": "Profile 1", "name": "A学长"}, display=":99")
+    # Window 101 was used recently (30s ago < 600s): LLM passing new_window=True must be suppressed!
+    record_window_activity(101, ":99", ephemeral=False, lock_dir=lock_dir, now=now - 30.0)
+
+    live_wins: list[dict[str, Any]] = [
+        {
+            "window_id": 101,
+            "wm_class": "google-chrome.Google-chrome",
+            "title": "视频号助手 - Google Chrome",
+            "focused": True,
+            "bounds": {"x": 0, "y": 0, "width": 2560, "height": 1600},
+        }
+    ]
+    launched_cmds: list[list[str]] = []
+    closed_wids: list[int] = []
+    next_wid = {"val": 300}
+
+    def _fake_list_windows():
+        return {
+            "active_window_id": live_wins[-1]["window_id"] if live_wins else None,
+            "windows": list(live_wins),
+        }
+
+    def _fake_close_window(window_id=None, **_kwargs):
+        wid = int(window_id)
+        closed_wids.append(wid)
+        live_wins[:] = [w for w in live_wins if int(w["window_id"]) != wid]
+        concurrency.remove_window_activity(wid, ":99", lock_dir=lock_dir)
+        return {"ok": True, "action": "close_window", "window_id": wid, "closed": True}
+
+    class _DummyPopen:
+        def __init__(self, cmd, **_kwargs):
+            launched_cmds.append(list(cmd))
+            if "--new-window" in cmd:
+                next_wid["val"] += 1
+                live_wins.append(
+                    {
+                        "window_id": next_wid["val"],
+                        "wm_class": "google-chrome.Google-chrome",
+                        "title": "Fresh - Google Chrome",
+                        "focused": True,
+                        "bounds": {"x": 0, "y": 0, "width": 2560, "height": 1600},
+                    }
+                )
+
+    monkeypatch.setattr(desktop_ops, "list_windows_data", _fake_list_windows)
+    monkeypatch.setattr(desktop_ops, "close_window_impl", _fake_close_window)
+    monkeypatch.setattr(desktop_ops, "activate_window_impl", lambda **_kw: {"ok": True})
+    monkeypatch.setattr(desktop_ops.subprocess, "Popen", _DummyPopen)
+
+    res_reuse = open_chrome_tabs_impl(
+        ["https://channels.weixin.qq.com"],
+        profile="A学长",
+        new_window=True,
+        wait_ms=100,
+    )
+    assert res_reuse["ok"] is True
+    assert res_reuse["suppressed_new_window"] is True
+    assert res_reuse["new_window"] is False
+    assert res_reuse["target_window_id"] == 101
+    assert "--new-window" not in launched_cmds[-1]
+    assert closed_wids == []
+
+    # 2) Age window 101 past 10 minutes (650s >= 600s) -> must atomically open fresh 301 & close 101!
+    record_window_activity(101, ":99", ephemeral=False, lock_dir=lock_dir, now=time.time() - 650.0)
+    res_rot = open_chrome_tabs_impl(
+        ["https://member.bilibili.com"],
+        profile="A学长",
+        wait_ms=200,
+    )
+    assert res_rot["ok"] is True
+    assert res_rot["target_window_id"] == 301
+    assert res_rot["rotated_old_window_id"] == 101
+    assert res_rot["new_window"] is False
+    assert "--profile-directory=Profile 1" in launched_cmds[-1]
+    assert [w["window_id"] for w in live_wins] == [301]
+
+    # 3) Ephemeral second window spawned during active contention is reaped once expired (>180s)
+    live_wins.append(
+        {
+            "window_id": 404,
+            "wm_class": "google-chrome.Google-chrome",
+            "title": "Temp Concurrency - Google Chrome",
+            "focused": False,
+            "bounds": {"x": 0, "y": 0, "width": 2560, "height": 1600},
+        }
+    )
+    record_window_activity(
+        404, ":99", ephemeral=True, owner_pid=99999999, lock_dir=lock_dir, now=time.time() - 300.0
+    )
+    reaped = reap_stale_ephemeral_chrome_windows(":99")
+    assert reaped == [404]
+    assert [w["window_id"] for w in live_wins] == [301]

@@ -17,6 +17,7 @@
 #   ./scripts/agent_desktop.sh takeover                Open/focus full interactive VNC window
 #   ./scripts/agent_desktop.sh view [--view-only]      Alias for takeover (interactive VNC window)
 #   ./scripts/agent_desktop.sh status                  Show :99 health, windows & RAM usage
+#   ./scripts/agent_desktop.sh clean-chrome            Gracefully close :99 Chrome & free multi-GB RAM
 #   ./scripts/agent_desktop.sh stop                    Gracefully stop :99 & free 100% RAM
 # ==============================================================================
 
@@ -306,17 +307,34 @@ prepare_chrome_profile() {
     cp -f "$HOME/.config/google-chrome/Default/Bookmarks" "$CHROME_PROFILE_DIR/Default/Bookmarks" 2>/dev/null || true
   fi
 
-  # Prevent "Chrome didn't shut down correctly" infobar after stops
-  if [[ -f "$CHROME_PROFILE_DIR/Default/Preferences" ]]; then
-    "$PYTHON_BIN" - "$CHROME_PROFILE_DIR/Default/Preferences" <<'PY' 2>/dev/null || true
+  # Enable Chrome native Memory Saver (`high_efficiency_mode.state = 2`) & clean exit flags when stopped
+  if ! pgrep -u "$USER" -f -- "[c]hrome.*--user-data-dir=$CHROME_PROFILE_DIR" >/dev/null 2>&1; then
+    "$PYTHON_BIN" - "$CHROME_PROFILE_DIR" <<'PY' 2>/dev/null || true
 import json, sys
 from pathlib import Path
-p = Path(sys.argv[1])
-data = json.loads(p.read_text(encoding="utf-8"))
-prof = data.setdefault("profile", {})
-prof["exit_type"] = "Normal"
-prof["exited_cleanly"] = True
-p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+base = Path(sys.argv[1])
+ls_path = base / "Local State"
+ls_data = {}
+if ls_path.is_file():
+    try:
+        loaded = json.loads(ls_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            ls_data = loaded
+    except Exception:
+        ls_data = {}
+ls_data.setdefault("performance_tuning", {}).setdefault("high_efficiency_mode", {})["state"] = 2
+ls_path.write_text(json.dumps(ls_data, ensure_ascii=False), encoding="utf-8")
+
+for p in base.glob("*/Preferences"):
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        prof = data.setdefault("profile", {})
+        prof["exit_type"] = "Normal"
+        prof["exited_cleanly"] = True
+        p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        continue
 PY
   fi
 }
@@ -367,6 +385,20 @@ launch_chrome() {
 }
 
 stop_agent_chrome() {
+  # 1. Gracefully close Chrome X11 windows via EWMH WM_DELETE_WINDOW first so SQLite Cookies flush cleanly
+  if command -v wmctrl >/dev/null 2>&1 && is_display_alive; then
+    local hex_wids
+    hex_wids="$(DISPLAY="$AGENT_DISPLAY" wmctrl -l -x 2>/dev/null | awk 'tolower($3) ~ /google-chrome/ {print $1}' || true)"
+    for hw in $hex_wids; do
+      DISPLAY="$AGENT_DISPLAY" wmctrl -i -c "$hw" >/dev/null 2>&1 || true
+    done
+    for _ in {1..25}; do
+      pgrep -u "$USER" -f -- "[c]hrome.*--user-data-dir=$CHROME_PROFILE_DIR" >/dev/null 2>&1 || break
+      sleep 0.1
+    done
+  fi
+
+  # 2. Terminate any lingering background Chrome helper/service-worker processes
   local chrome_pids
   chrome_pids="$(pgrep -u "$USER" -f -- "[c]hrome.*--user-data-dir=$CHROME_PROFILE_DIR" || true)"
   if [[ -n "$chrome_pids" ]]; then
@@ -376,6 +408,9 @@ stop_agent_chrome() {
       sleep 0.1
     done
   fi
+
+  rm -f "${RUNTIME_HCU_DIR}/claims__"*.json 2>/dev/null || true
+  prepare_chrome_profile
 }
 
 sync_google_auth() {
@@ -526,6 +561,11 @@ case "$CMD" in
   vnc)
     open_viewer
     ;;
+  clean-chrome|stop-chrome|gc)
+    stop_agent_chrome
+    echo "[OK] Gracefully closed $AGENT_DISPLAY Chrome & enabled native Memory Saver (desktop stays ready)"
+    show_status
+    ;;
   stop|down)
     stop_desktop
     show_status
@@ -540,7 +580,7 @@ case "$CMD" in
     show_status
     ;;
   *)
-    echo "Usage: $0 {start|ensure|chrome|open|sync-google|monitor|takeover|view|status|stop|restart} [--with-chrome] [--view-only] [URL...]" >&2
+    echo "Usage: $0 {start|ensure|chrome|open|sync-google|monitor|takeover|view|status|clean-chrome|stop|restart} [--with-chrome] [--view-only] [URL...]" >&2
     exit 2
     ;;
 esac

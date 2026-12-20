@@ -11,6 +11,7 @@ Architecture:
 
 from __future__ import annotations
 
+import os
 import random
 import re
 import time
@@ -21,6 +22,8 @@ from .config import SETTINGS
 from .desktop_ops import (
     activate_window_impl,
     add_hashtags_impl,
+    close_chrome_tab_impl,
+    close_window_impl,
     confirm_save_dialog_impl,
     detect_recent_downloads,
     ensure_pinned_window_focused,
@@ -36,6 +39,7 @@ from .desktop_ops import (
 )
 from .human_kinematics import (
     aim_settle_delay_s,
+    human_reading_wait_ms,
     jitter_target_point,
     lognormal_delay_s,
     saccade_step_pause_s,
@@ -334,7 +338,7 @@ def _actuate_located_step(
         if text or clear_first:
             fill_res = type_text_impl(
                 text=text,
-                method=step.get("method", "paste"),
+                method=step.get("method", "auto"),
                 clear_first=clear_first,
                 press_enter=press_enter,
             )
@@ -524,9 +528,13 @@ def wait_until_text_local(
 
     t_limit = max(300, min(120000, int(timeout_ms)))
     p_wait = max(200, min(5000, int(poll_ms)))
-    deadline = time.monotonic() + (t_limit / 1000.0)
+    t0_mono = time.monotonic()
+    deadline = t0_mono + (t_limit / 1000.0)
+    hard_deadline = t0_mono + min(180.0, (t_limit / 1000.0) * 1.6)
     polls = 0
     last_snap = None
+    max_progress_pct: float | None = None
+    progress_extensions = 0
 
     while True:
         polls += 1
@@ -554,9 +562,33 @@ def wait_until_text_local(
                 "snapshot_id": snap.snapshot_id,
                 "element_count": len(snap.elements),
             }
+            if progress_extensions > 0:
+                out["progress_extensions"] = progress_extensions
             if include_map:
                 out["rows_view"] = snap.rows_text
             return out
+
+        # Progress-aware lease extension: if an upload/transcode percentage (`18%` -> `54%`) is
+        # actively advancing on screen, extend deadline up to `1.6x` so large uploads don't abort at 90%!
+        pct_matches = [
+            float(m)
+            for m in re.findall(r"(?<!\d)(\d{1,2}(?:\.\d+)?)\s*%", haystack)
+            if 0.0 < float(m) < 100.0
+        ]
+        if pct_matches:
+            cur_pct = max(pct_matches)
+            if max_progress_pct is None:
+                max_progress_pct = cur_pct
+            elif cur_pct > (max_progress_pct + 0.4):
+                max_progress_pct = cur_pct
+                now_m = time.monotonic()
+                bumped = min(
+                    hard_deadline,
+                    max(deadline, now_m + min(15.0, (t_limit / 1000.0) * 0.45)),
+                )
+                if bumped > deadline:
+                    deadline = bumped
+                    progress_extensions += 1
 
         if time.monotonic() >= deadline:
             break
@@ -1518,7 +1550,16 @@ def execute_smart_flow(
                     window_title=step.get("window_title"),
                     new_window=step.get("new_window"),
                     profile=step.get("profile"),
+                    replace_tabs=step.get("replace_tabs"),
                 )
+            elif act in ("close_window", "close_chrome_window"):
+                r = close_window_impl(
+                    window_id=step.get("window_id"),
+                    only_ephemeral=bool(step.get("only_ephemeral", False)),
+                    wait_ms=int(step.get("wait_ms", 900)),
+                )
+            elif act in ("close_tab", "close_chrome_tab"):
+                r = close_chrome_tab_impl(count=int(step.get("count", 1)))
             elif act in ("switch_tab", "switch_chrome_tab"):
                 r = switch_chrome_tab_impl(
                     tab_index=step.get("tab_index"),
@@ -1564,7 +1605,7 @@ def execute_smart_flow(
                     raw_txt = raw_txt.rstrip(" \t\r\n\u3000") + " "
                 r = type_text_impl(
                     text=raw_txt,
-                    method=step.get("method", "paste"),
+                    method=step.get("method", "auto"),
                     clear_first=bool(step.get("clear_first", False)),
                     press_enter=press_ent,
                 )
@@ -1586,7 +1627,16 @@ def execute_smart_flow(
                     wait_for_dialog_ms=int(step.get("wait_for_dialog_ms", 2500)),
                 )
             elif act == "wait":
-                ms = max(10, min(15000, int(step.get("ms", 500))))
+                req_ms = max(10, min(20000, int(step.get("ms", 500))))
+                use_jitter = bool(step.get("jitter", True))
+                ms = human_reading_wait_ms(req_ms, jitter=use_jitter)
+                if ms >= 2000 and use_jitter and "PYTEST_CURRENT_TEST" not in os.environ:
+                    try:
+                        from .x11_driver import xlib_micro_drift
+
+                        xlib_micro_drift()
+                    except Exception:
+                        pass
                 if ms >= 1500:
                     with yield_display_lock(
                         get_active_display(),
@@ -1595,7 +1645,7 @@ def execute_smart_flow(
                         time.sleep(ms / 1000.0)
                 else:
                     time.sleep(ms / 1000.0)
-                r = {"ok": True, "action": "wait", "ms": ms}
+                r = {"ok": True, "action": "wait", "ms": ms, "requested_ms": req_ms}
             else:
                 r = {"ok": False, "action": act, "error": f"Unknown smart_flow action: {act}"}
 

@@ -277,4 +277,90 @@ def test_chrome_multi_profile_resolution_and_safety_guard(tmp_path: Path, monkey
     assert pruned == {12345: {"directory": "Profile 1", "name": "A学长"}}
 
 
+def test_chrome_memory_saver_and_25min_idle_hibernation(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import time
+
+    from human_computer_use import concurrency
+    from human_computer_use.concurrency import touch_display_activity
+    from human_computer_use.desktop_ops import (
+        ensure_chrome_memory_saver_configured,
+        hibernate_idle_virtual_chrome,
+    )
+
+    agent_dir = tmp_path / "chrome-agent"
+    (agent_dir / "Default").mkdir(parents=True)
+    (agent_dir / "Profile 1").mkdir(parents=True)
+    (agent_dir / "Default" / "Preferences").write_text(
+        '{"profile":{"exit_type":"Crashed","exited_cleanly":false}}',
+        encoding="utf-8",
+    )
+    (agent_dir / "Profile 1" / "Preferences").write_text(
+        '{"profile":{"exit_type":"Crashed","exited_cleanly":false}}',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(desktop_ops, "_is_agent_chrome_running", lambda _d: False)
+    assert ensure_chrome_memory_saver_configured(agent_dir) is True
+
+    ls = json.loads((agent_dir / "Local State").read_text(encoding="utf-8"))
+    assert ls["performance_tuning"]["high_efficiency_mode"]["state"] == 2
+    for sub in ("Default", "Profile 1"):
+        pref = json.loads((agent_dir / sub / "Preferences").read_text(encoding="utf-8"))
+        assert pref["profile"]["exit_type"] == "Normal"
+        assert pref["profile"]["exited_cleanly"] is True
+
+    # Verify 25-minute (1500s) idle hibernation guards
+    lock_dir = tmp_path / "locks"
+    patched = replace(
+        desktop_ops.SETTINGS,
+        default_display=":99",
+        host_display=":1",
+        virtual_chrome_user_data_dir=agent_dir,
+        chrome_idle_hibernate_sec=1500.0,
+        lock_dir=lock_dir,
+    )
+    monkeypatch.setattr(desktop_ops, "SETTINGS", patched)
+    monkeypatch.setattr(x11_driver, "SETTINGS", patched)
+    monkeypatch.setattr(concurrency, "SETTINGS", patched)
+
+    # Never hibernate physical host display :1
+    host_res = hibernate_idle_virtual_chrome(":1")
+    assert host_res["hibernated"] is False
+    assert host_res["skipped_reason"] == "not_virtual_display"
+
+    # Recently active (5 minutes ago < 25 minutes) -> skip
+    touch_display_activity(":99", lock_dir=lock_dir, now=time.time() - 300.0)
+    active_res = hibernate_idle_virtual_chrome(":99")
+    assert active_res["hibernated"] is False
+    assert active_res["skipped_reason"] == "recently_active"
+
+    # Idle for 26 minutes (1560s >= 1500s), no downloads -> hibernate & clear window claims!
+    touch_display_activity(":99", window_id=777, lock_dir=lock_dir, now=time.time() - 1560.0)
+    running_state = {"alive": True}
+    monkeypatch.setattr(desktop_ops, "_is_agent_chrome_running", lambda _d: running_state["alive"])
+    monkeypatch.setattr(desktop_ops, "has_active_crdownloads", lambda: False)
+    monkeypatch.setattr(
+        desktop_ops.subprocess,
+        "check_output",
+        lambda *_a, **_kw: "0x01000003 0 google-chrome.Google-chrome debian Tab - Google Chrome\n",
+    )
+
+    def _fake_run(cmd, **_kw):
+        if "wmctrl" in str(cmd[0]) and "-c" in cmd:
+            running_state["alive"] = False
+
+        class _R:
+            returncode = 0
+
+        return _R()
+
+    monkeypatch.setattr(desktop_ops.subprocess, "run", _fake_run)
+    hib_res = hibernate_idle_virtual_chrome(":99")
+    assert hib_res["ok"] is True
+    assert hib_res["hibernated"] is True
+    assert hib_res["closed_windows"] == 1
+    assert running_state["alive"] is False
+
+
 

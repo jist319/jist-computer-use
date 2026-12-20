@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import random
 import shutil
+import threading
 import time
 from contextlib import nullcontext
 from typing import Any, Callable, Literal, TypeVar
@@ -15,15 +17,26 @@ from mcp.types import ImageContent, TextContent
 
 from . import __version__
 from .batch import execute_batch_steps
-from .concurrency import display_lock, get_other_claimed_windows, get_pinned_window
+from .concurrency import (
+    display_lock,
+    get_display_idle_seconds,
+    get_other_claimed_windows,
+    get_pinned_window,
+    touch_display_activity,
+    try_nonblocking_display_lock,
+)
 from .config import SETTINGS, resolve_gemini_api_key
 from .desktop_ops import (
     activate_window_impl,
     add_hashtags_impl,
+    cleanup_session_ephemeral_windows,
+    ensure_chrome_memory_saver_configured,
     ensure_pinned_window_focused,
+    hibernate_idle_virtual_chrome,
     list_windows_data,
     open_chrome_tabs_impl,
     press_key_impl,
+    reap_stale_ephemeral_chrome_windows,
     select_file_dialog_impl,
     switch_chrome_tab_impl,
     type_text_impl,
@@ -72,8 +85,9 @@ SERVER_INSTRUCTIONS = (
     "dialogs (returning `downloaded_files` in `~/下载`), and returns the final `screen_map_rows` text table! "
     "3) INTERACTIVE PURE-TEXT SCREEN DOM (`get_screen_map` + `click_element`, ~0.5s, ZERO IMAGE TOKENS): "
     "Whenever reading creator analytics tables directly, call `get_screen_map()` instead of `screenshot()`. "
-    "4) PARALLEL TABS, MULTI-PROFILE & 1-SECOND FILE PICKER: Use `open_chrome_tabs` (pass `profile='<name or directory>'` "
-    "such as `profile='A学长'` or `profile='Default'` to target a specific Chrome profile without cross-account mistakes, or pass `window_id`) "
+    "4) PARALLEL TABS, SINGLE-WINDOW REUSE & 1-SECOND FILE PICKER: Use `open_chrome_tabs` (pass `profile='<name or directory>'` "
+    "such as `profile='A学长'` or `profile='Default'` to reuse that Chrome profile's single window without opening extra windows; "
+    "NEVER pass `new_window=True` unless explicitly requested — stale >10min windows automatically rotate out old tabs, or pass `replace_tabs=True`) "
     "and ALWAYS use `select_file_dialog` (`Ctrl+L` path paste) instead of browsing GTK folders visually. "
     "5) COORDINATE SCALING & SAFETY: `screenshot` defaults to 1280x800 (`detail='standard'`) with auto-scaling; "
     "`get_screen_map` and `jev_inspect` return native desktop pixels (`coordinate_space='desktop'`). "
@@ -121,6 +135,13 @@ def collect_environment_diagnostics(log_tail_limit: int = 200) -> dict[str, Any]
         "virtual_chrome_user_data_dir": str(SETTINGS.virtual_chrome_user_data_dir),
         "pinned_window_id": get_pinned_window(active_dpy),
         "other_session_window_claims": get_other_claimed_windows(active_dpy),
+        "display_idle_seconds": get_display_idle_seconds(active_dpy),
+        "window_policy": {
+            "single_window_per_profile": SETTINGS.single_window_per_profile,
+            "claim_ttl_sec": SETTINGS.window_claim_ttl_sec,
+            "stale_window_rotate_sec": SETTINGS.stale_window_rotate_sec,
+            "chrome_idle_hibernate_sec": SETTINGS.chrome_idle_hibernate_sec,
+        },
     }
     try:
         sw, sh = screen_size()
@@ -184,7 +205,9 @@ def _invoke_with_telemetry(
     lock_ctx = display_lock(get_active_display()) if use_display_lock else nullcontext(0)
     try:
         with lock_ctx as lock_wait_ms:
+            active_dpy = get_active_display()
             if use_display_lock:
+                touch_display_activity(active_dpy)
                 ensure_virtual_viewer_open()
                 if restore_pinned_window:
                     try:
@@ -192,6 +215,8 @@ def _invoke_with_telemetry(
                     except Exception as focus_exc:
                         TELEMETRY.debug("Pinned window focus restore skipped: %s", focus_exc)
             ret_val, summary = fn(call_seq)
+            if use_display_lock:
+                touch_display_activity(get_active_display())
             if lock_wait_ms:
                 summary = dict(summary)
                 summary["lock_wait_ms"] = lock_wait_ms
@@ -342,9 +367,10 @@ def open_chrome_tabs(
     window_title: str | None = None,
     new_window: bool | None = None,
     profile: str | None = None,
+    replace_tabs: bool | None = None,
     screenshot_after: bool = True,
 ) -> list[ImageContent | TextContent]:
-    """Open URLs in Chrome. Pass `profile` (e.g. display name `'A学长'`, directory `'Default'` / `'Profile 1'`, email, or 1-based index `'1'` / `'2'`) to open directly inside that Chrome profile's window and pin this conversation to it (prevents cross-account mistakes)."""
+    """Open URLs in Chrome, automatically reusing the single window for `profile` (e.g. `'A学长'`, `'Default'`, `'1'`, `'2'`) and rotating away stale >10min old tabs (`replace_tabs=True` forces immediate clean-tab rotation; avoid `new_window=True`)."""
 
     def _run(_seq: int) -> tuple[list[ImageContent | TextContent], dict[str, Any]]:
         res = open_chrome_tabs_impl(
@@ -355,6 +381,7 @@ def open_chrome_tabs(
             window_title=window_title,
             new_window=new_window,
             profile=profile,
+            replace_tabs=replace_tabs,
         )
         return format_result(res, screenshot_after=screenshot_after, settle_ms=150), res
 
@@ -368,6 +395,7 @@ def open_chrome_tabs(
             "window_title": window_title,
             "new_window": new_window,
             "profile": profile,
+            "replace_tabs": replace_tabs,
             "screenshot_after": screenshot_after,
         },
         _run,
@@ -421,7 +449,7 @@ def select_file_dialog(
 def move_mouse(
     x: int,
     y: int,
-    speed_factor: float = 2.6,
+    speed_factor: float = 1.9,
     jitter_amplitude: float = 0.3,
     straight: bool = False,
     coordinate_space: CoordinateSpace = "auto",
@@ -460,7 +488,7 @@ def click(
     y: int,
     button: Literal["left", "right", "middle"] = "left",
     clicks: int = 1,
-    speed_factor: float = 2.6,
+    speed_factor: float = 1.9,
     jitter_amplitude: float = 0.3,
     straight: bool = False,
     coordinate_space: CoordinateSpace = "auto",
@@ -586,12 +614,12 @@ def scroll(
 @mcp.tool()
 def type_text(
     text: str,
-    method: Literal["paste", "keys"] = "paste",
+    method: Literal["paste", "keys", "auto"] = "auto",
     clear_first: bool = False,
     press_enter: bool = False,
     screenshot_after: bool = False,
 ) -> list[ImageContent | TextContent]:
-    """Input text into the focused field. Set clear_first=true to replace existing text (Ctrl+A + BackSpace)."""
+    """Input text into the focused field (`auto` types short <=28-char ASCII/numbers with human burst cadence and pastes CJK/long text). Set clear_first=true to replace existing text."""
 
     def _run(_seq: int) -> tuple[list[ImageContent | TextContent], dict[str, Any]]:
         res = type_text_impl(
@@ -666,16 +694,16 @@ def press_key(
 def run_batch(
     steps: list[dict[str, Any]],
     coordinate_space: CoordinateSpace = "auto",
-    speed_factor: float = 2.6,
+    speed_factor: float = 1.9,
     screenshot_after: bool = True,
     detail: ScreenshotDetail = "standard",
 ) -> list[ImageContent | TextContent]:
     """
     Execute an ordered sequence of coordinate, `[#ID]` Screen DOM, or keyboard UI steps in ONE turn.
 
-    Actions: "activate_window", "open_chrome_tabs", "switch_tab", "click_element", "fill_element",
-    "move_mouse", "click", "drag", "scroll", "type_text", "add_hashtags", "press_key",
-    "select_file_dialog", "wait".
+    Actions: "activate_window", "open_chrome_tabs", "switch_tab", "close_tab", "close_window",
+    "click_element", "fill_element", "move_mouse", "click", "drag", "scroll", "type_text",
+    "add_hashtags", "press_key", "select_file_dialog", "wait".
     """
 
     def _run(call_seq: int) -> tuple[list[ImageContent | TextContent], dict[str, Any]]:
@@ -788,7 +816,7 @@ def click_element(
     element_id: int,
     button: Literal["left", "right", "middle"] = "left",
     clicks: int = 1,
-    speed_factor: float = 2.6,
+    speed_factor: float = 1.9,
     offset_x: int = 0,
     offset_y: int = 0,
     hover_ms: int = 0,
@@ -908,7 +936,7 @@ def jev_inspect(
 def run_smart_flow(
     steps: list[dict[str, Any]],
     site: str | None = None,
-    speed_factor: float = 2.6,
+    speed_factor: float = 1.9,
     screenshot_after: bool = True,
     detail: ScreenshotDetail = "standard",
     allow_final_submit: bool = False,
@@ -941,8 +969,9 @@ def run_smart_flow(
     - `{"action": "confirm_save_dialog", "wait_for_dialog_ms"?: 1800}` (presses Return on OS GTK file-save dialog & reports saved file path in `~/下载`)
 
     Also accepts all deterministic actions in the same list:
-    `"open_chrome_tabs"`, `"switch_tab"`, `"activate_window"`, `"click"`, `"move_mouse"`,
-    `"drag"`, `"scroll"`, `"type_text"`, `"add_hashtags"`, `"press_key"`, `"select_file_dialog"`, `"wait"`.
+    `"open_chrome_tabs"`, `"switch_tab"`, `"close_tab"`, `"close_window"`, `"activate_window"`,
+    `"click"`, `"move_mouse"`, `"drag"`, `"scroll"`, `"type_text"`, `"add_hashtags"`,
+    `"press_key"`, `"select_file_dialog"`, `"wait"`.
 
     Automatically halts if JEV detects a CAPTCHA/slider/login wall, if confidence is too low,
     before final Publish/Pay buttons (unless `allow_final_submit=True`), or on physical (0,0) fail-safe.
@@ -993,7 +1022,7 @@ def jev_autopilot(
     max_steps: int = 8,
     window_id: int | None = None,
     window_title: str | None = None,
-    speed_factor: float = 2.6,
+    speed_factor: float = 1.9,
     screenshot_after: bool = False,
     detail: ScreenshotDetail = "high",
     allow_final_submit: bool = False,
@@ -1077,8 +1106,45 @@ def get_diagnostics(log_tail_limit: int = 200) -> str:
     return json.dumps(diag, ensure_ascii=False, indent=2)
 
 
+def _idle_chrome_watchdog_loop(poll_interval_sec: float = 45.0) -> None:
+    """Background daemon that reaps expired ephemeral windows (>3m) and hibernates idle `:99` Chrome (>25m)."""
+    while True:
+        time.sleep(max(10.0, float(poll_interval_sec)))
+        try:
+            dpy = (SETTINGS.default_display or get_active_display()).strip()
+            if not is_virtual_display(dpy):
+                continue
+            # 1) If total `:99` display inactivity exceeds threshold (default 25m), hibernate Chrome completely
+            if SETTINGS.chrome_idle_hibernate_sec > 0.0:
+                h_res = hibernate_idle_virtual_chrome(dpy)
+                if h_res.get("hibernated"):
+                    continue
+            # 2) Otherwise, reap any expired (>3m) temporary concurrency windows while non-blocking
+            with try_nonblocking_display_lock(dpy) as got_lock:
+                if got_lock:
+                    reaped = reap_stale_ephemeral_chrome_windows(dpy)
+                    if reaped:
+                        TELEMETRY.info(
+                            "Reaped stale ephemeral Chrome windows on DISPLAY=%s: %s",
+                            dpy,
+                            reaped,
+                        )
+        except Exception as exc:
+            TELEMETRY.debug("Idle Chrome watchdog tick skipped: %s", exc)
+
+
 def run_stdio_server() -> None:
     """Initialize trajectory model, pre-warm ONNX Screen DOM in background, and start MCP stdio loop."""
+    atexit.register(cleanup_session_ephemeral_windows)
+    ensure_chrome_memory_saver_configured(SETTINGS.virtual_chrome_user_data_dir)
+    touch_display_activity(SETTINGS.default_display or get_active_display())
+    watchdog = threading.Thread(
+        target=_idle_chrome_watchdog_loop,
+        name="hcu-idle-chrome-watchdog",
+        daemon=True,
+    )
+    watchdog.start()
+
     prewarm_controller()
     prewarm_screen_dom(background=True)
     has_key = bool(resolve_gemini_api_key(SETTINGS.project_root / ".env"))

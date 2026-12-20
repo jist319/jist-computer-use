@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import random
 
+from human_computer_use.desktop_ops import should_use_burst_keystrokes
 from human_computer_use.human_kinematics import (
     chord_timing_profile_s,
     hashtag_popup_wait_s,
+    human_reading_wait_ms,
+    keystroke_inter_char_delay_s,
     parse_key_chord,
     plan_inertial_scroll_strokes,
+    plan_micro_overshoot,
     saccade_step_pause_s,
     sample_box_landing_point,
+    sample_glide_speed_factor,
+    sample_idle_breathing_drift,
 )
 
 
@@ -87,3 +93,52 @@ def test_inertial_scroll_damping_and_multi_stroke_splitting() -> None:
     assert sum(s["notches"] for s in multi) == 18
     assert 0.14 <= multi[0]["post_stroke_pause_s"] <= 0.32
     assert multi[-1]["post_stroke_pause_s"] == 0.0
+
+
+def test_glide_velocity_variance_micro_overshoot_and_reading_jitter() -> None:
+    rng = random.Random(20261220)
+
+    # 1) Per-glide velocity factor fluctuates naturally around 1.9 without flat constants
+    speeds = [sample_glide_speed_factor(1.9, rng=rng) for _ in range(30)]
+    assert len(set(speeds)) >= 25
+    assert all(1.9 * 0.71 <= s <= 1.9 * 1.33 for s in speeds)
+
+    # 2) Two-Submovement micro-overshoot: never triggers on short (<520px) glides, ~22% on long glides
+    short_hits = [
+        plan_micro_overshoot((400, 400), (650, 500), 2560, 1600, rng=rng) for _ in range(60)
+    ]
+    assert all(h is None for h in short_hits)
+
+    long_hits = [
+        plan_micro_overshoot((120, 180), (1680, 1060), 2560, 1600, rng=rng) for _ in range(200)
+    ]
+    triggered = [h for h in long_hits if h is not None]
+    assert 24 <= len(triggered) <= 68
+    for h in triggered:
+        ox, oy = h["overshoot_xy"]
+        assert 4 <= ox <= 2556 and 4 <= oy <= 1596
+        assert 3.5 <= h["overshoot_px"] <= 11.0
+        assert 0.022 <= h["correction_pause_s"] <= 0.055
+
+    # 3) De-periodicized `wait` reading cadence & idle breathing drift
+    assert human_reading_wait_ms(80, jitter=True, rng=rng) == 80
+    assert human_reading_wait_ms(3000, jitter=False, rng=rng) == 3000
+    reading_waits = [human_reading_wait_ms(3000, jitter=True, rng=rng) for _ in range(30)]
+    assert len(set(reading_waits)) >= 24
+    assert all(2500 <= w <= 5200 for w in reading_waits)
+
+    drifts = [sample_idle_breathing_drift(900, 600, 2560, 1600, rng=rng) for _ in range(100)]
+    non_none_drifts = [d for d in drifts if d is not None]
+    assert 20 <= len(non_none_drifts) <= 55
+    assert all(abs(d[0] - 900) <= 3 and abs(d[1] - 600) <= 2 for d in non_none_drifts)
+
+    # 4) Short ASCII / timestamp burst typing vs CJK / long text paste routing
+    assert should_use_burst_keystrokes("2026-12-21 18:05", "auto") is True
+    assert should_use_burst_keystrokes("Claude Code", "auto") is True
+    assert should_use_burst_keystrokes("2026-12-21 18:05", "paste") is False
+    assert should_use_burst_keystrokes("中文标题自动走粘贴", "auto") is False
+    assert should_use_burst_keystrokes("a" * 40, "auto") is False
+
+    fast_bursts = [keystroke_inter_char_delay_s("e", "r", rng=rng) for _ in range(40)]
+    slow_trans = [keystroke_inter_char_delay_s("1", ":", rng=rng) for _ in range(40)]
+    assert (sum(slow_trans) / len(slow_trans)) > (sum(fast_bursts) / len(fast_bursts)) * 1.4
