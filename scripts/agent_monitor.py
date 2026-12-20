@@ -54,16 +54,23 @@ _preinit_x11_display_and_wmclass_env()
 import gi  # noqa: E402
 from gi.repository import GLib  # noqa: E402
 
-# Must run BEFORE importing Gtk/Gdk so gtk_init() sets WM_CLASS on BOTH WM_CLIENT_LEADER and Gtk.Window
+# Must run BEFORE importing Gtk/Gdk so gtk_init() sets WM_CLASS on BOTH WM_CLIENT_LEADER and Gtk.Window.
+# Shield custom CLI flags (`--agent-display`, etc.) from `Gtk.init_check(sys.argv)` during import.
 GLib.set_prgname("jist-computer-use")
 GLib.set_application_name("JistComputerUse")
+_saved_argv = list(sys.argv)
+sys.argv = ["jist-computer-use"]
+try:
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("GdkX11", "3.0")
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Pango", "1.0")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Gdk, GdkPixbuf, GdkX11, Gtk, Pango, PangoCairo  # noqa: E402,F401
+finally:
+    sys.argv = _saved_argv
 
-gi.require_version("Gtk", "3.0")
-gi.require_version("Gdk", "3.0")
-gi.require_version("Pango", "1.0")
-gi.require_version("PangoCairo", "1.0")
-from gi.repository import Gdk, GdkPixbuf, Gtk, Pango, PangoCairo  # noqa: E402
-
+GLib.set_prgname("jist-computer-use")
 try:
     Gdk.set_program_class("JistComputerUse")
 except Exception:
