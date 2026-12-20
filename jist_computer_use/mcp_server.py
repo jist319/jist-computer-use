@@ -73,6 +73,10 @@ T = TypeVar("T")
 
 SERVER_INSTRUCTIONS = (
     f"Cross-platform (Linux / Windows / macOS) zero-CDP desktop automation powered by Local ONNX Screen DOM + Gemini Decision 2 + Native Human Kinematics (v{__version__}). "
+    "0) FIRST-RUN ONBOARDING & MISSING API KEY AUTO-GUIDANCE: If `GEMINI_API_KEY` is missing (`DecisionConfigError` or `api_key_configured: false` in `get_diagnostics`), "
+    "proactively guide the user in plain language to create a key at https://aistudio.google.com/apikey and offer to write `GEMINI_API_KEY=<key>` into `.env` "
+    "(hot-reloaded dynamically with ZERO MCP restart needed; pure-local `get_screen_map` + `click_element` still works offline!). On macOS, if `macos_permissions` reports false, "
+    "guide the user to grant Accessibility & Screen Recording in System Settings -> Privacy & Security. "
     "SPEED BEST PRACTICES (CRITICAL — AVOID 35s/STEP LLM ROUND-TRIPS): "
     "1) ONE-CALL MULTI-STEP SEMANTIC PLAYBOOKS (`run_smart_flow`, ~0.6s/step, ZERO IMAGE UPLOAD IN L1): "
     "Instead of playing single-step `get_screen_map -> think -> click_element` ping-pong across 10 LLM turns, "

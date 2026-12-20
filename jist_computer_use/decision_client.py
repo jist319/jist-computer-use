@@ -616,11 +616,22 @@ class GeminiDecisionClient:
         self._cached_key_url: tuple[str, str] | None = None
 
     def _require_api_key(self) -> str:
+        from .config import PROJECT_ROOT, _default_user_config_dir
+
         key = resolve_gemini_api_key(self.settings.project_root / ".env")
+        if not key and self.settings.project_root == PROJECT_ROOT:
+            key = resolve_gemini_api_key(_default_user_config_dir() / ".env")
         if not key:
+            repo_env = self.settings.project_root / ".env"
+            user_env = _default_user_config_dir() / ".env"
+            target_env = repo_env if (self.settings.project_root / "pyproject.toml").is_file() else user_env
             raise DecisionConfigError(
-                "GEMINI_API_KEY is not configured. Please paste `GEMINI_API_KEY=<your_key>` "
-                f"into {self.settings.project_root / '.env'} (hot-reloaded automatically, no restart needed)."
+                "GEMINI_API_KEY is not configured yet (required for `gemini-decision-2` L1/L2 semantic UI localization). "
+                "[AGENT_ONBOARDING_HINT]: Please proactively guide the user in plain language: "
+                "1) Tell them to create a Gemini API Key at https://aistudio.google.com/apikey ; "
+                f"2) Ask them to send it or save `GEMINI_API_KEY=<your_key>` into `{target_env}` "
+                "(hot-reloaded immediately — NO MCP restart required!); "
+                "3) Mention that pure-local `get_screen_map` + `click_element` (ONNX RapidOCR) still works offline without an API key."
             )
         return key
 

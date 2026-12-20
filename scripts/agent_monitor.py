@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Ultra-fast 60 FPS Zero-Copy XShm Picture-in-Picture monitor & in-place takeover for DISPLAY=:99.
+"""Ultra-fast 120 FPS Zero-Copy XShm Picture-in-Picture monitor & in-place takeover for DISPLAY=:99.
 
 Architecture (eliminates GTK UI-thread stalls & VNC compression lag):
 - Captures `2560x1600` frames from `:99` via POSIX MIT-SHM (`XShmGetImage` in `libXext.so.6`,
@@ -819,7 +819,7 @@ def _ensure_desktop_entry() -> bool:
             "Type=Application\n"
             "Name=JistComputerUse (:99 后台桌面)\n"
             "GenericName=AI Desktop Autopilot Monitor\n"
-            "Comment=60FPS Picture-in-Picture Live Monitor & Takeover for JistComputerUse (:99)\n"
+            "Comment=120FPS Picture-in-Picture Live Monitor & Takeover for JistComputerUse (:99)\n"
             f'Exec="{proj_root / "scripts" / "agent_desktop.sh"}" monitor\n'
             f"Icon={hicolor_png}\n"
             "Terminal=false\n"
@@ -1814,7 +1814,7 @@ class AgentPiPMonitor(Gtk.Window):
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="60FPS Zero-Copy XShm PiP monitor & in-place takeover for Agent X11 desktop"
+        description="120FPS Zero-Copy XShm PiP monitor & in-place takeover for Agent X11 desktop"
     )
     parser.add_argument(
         "--agent-display",

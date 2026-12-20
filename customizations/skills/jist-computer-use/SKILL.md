@@ -9,7 +9,12 @@ description: >-
   operating local Linux X11 GUI apps (Chrome, WPS, WeChat).
 ---
 
-# `jist-computer-use` (JistComputerUse) High-Speed Playbook (v2.9+)
+# `jist-computer-use` (JistComputerUse) High-Speed Playbook (v3.0+)
+
+> [!TIP]
+> **First-Run Onboarding Auto-Guidance (For AI Agents)**:
+> - If `GEMINI_API_KEY` is missing (`DecisionConfigError` or `api_key_configured: false` in `get_diagnostics`), **proactively prompt the user**: explain that `GEMINI_API_KEY` powers `gemini-decision-2` L1/L2 ~100ms semantic grounding (zero output tokens), share https://aistudio.google.com/apikey , and offer to write `GEMINI_API_KEY=...` into `.env` (hot-reloads immediately without restarting MCP!). Pure-local `get_screen_map` + `click_element` (`RapidOCR`) remains usable offline.
+> - On **macOS**, if `macos_permissions` reports `accessibility: false` or `screen_recording: false`, guide the user to enable **Accessibility (辅助功能)** and **Screen Recording (屏幕录制)** in `System Settings -> Privacy & Security`.
 
 `jist-computer-use` combines three zero-CDP layers so desktop & creator-platform tasks run **5–12x faster** without returning heavy screenshots or forcing single-step round-trips to the main LLM:
 1. **Local ONNX Screen DOM + Local Micro-Loops (`get_screen_map`, `click_element`, `wait_until_text`, `scroll_to_text`, `hover_element`, ~0.5s)**: Converts the live `2560x1600` X11 screen into a compact row-aligned `[#ID]` text & table map via local `RapidOCR` (zero image tokens), waits for upload completion locally, and scrolls long forms or time-picker drums (`18` / `07`) in 1 local step.

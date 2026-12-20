@@ -3,9 +3,13 @@ trigger: always_on
 description: "High-speed, zero-CDP execution rules whenever using the jist-computer-use (JistComputerUse) MCP server for desktop or creator-platform tasks."
 ---
 
-# Global `jist-computer-use` (JistComputerUse) Speed & Stealth Rules (v2.9+)
+# Global `jist-computer-use` (JistComputerUse) Speed & Stealth Rules (v3.0+)
 
-Whenever a task involves operating the user's real Linux X11 desktop, daily Chrome browser, local GUI apps (WPS, WeChat, etc.), or risk-controlled creator platforms (抖音, 小红书, 快手, B站, 视频号, X, YouTube) via the **`jist-computer-use`** MCP server:
+Whenever a task involves operating the desktop, Chrome browser, local GUI apps (WPS, WeChat, etc.), or risk-controlled creator platforms (抖音, 小红书, 快手, B站, 视频号, X, YouTube) via the **`jist-computer-use`** MCP server across **Linux, Windows, or macOS**:
+
+0. **First-Run Setup & Missing `GEMINI_API_KEY` / Permission Auto-Guidance**:
+   - If `GEMINI_API_KEY` is not configured yet (`api_key_configured: false` or `DecisionConfigError`), **proactively guide the user**: tell them `JistComputerUse` uses `GEMINI_API_KEY` (`gemini-decision-2`, zero output tokens) for L1/L2 semantic UI localization, share https://aistudio.google.com/apikey , and offer to save `GEMINI_API_KEY=<your_key>` into `.env` (hot-reloaded immediately with **no MCP restart needed**!). Mention that pure-local `get_screen_map` + `click_element` (ONNX `RapidOCR`) works offline even without a key.
+   - On **macOS**, if `macos_permissions` shows `accessibility: false` or `screen_recording: false`, guide the user to enable **辅助功能 (Accessibility)** and **屏幕录制 (Screen Recording)** for their Terminal/IDE in `系统设置 -> 隐私与安全性`.
 
 1. **Read the Skill & Minimal Schemas First (Do NOT Read All 22 JSON Schemas!)**:
    - Read `~/.gemini/config/skills/jist-computer-use/SKILL.md` (which embeds the complete `run_smart_flow` step cheat sheet & 5-platform publishing pitfall guide) and **only the 1–3 tool schemas you actually call** in `~/.gemini/antigravity/mcp/jist-computer-use/` (typically just `list_windows.json` and `run_smart_flow.json`, plus `click_element.json` or `jev_autopilot.json` if needed).

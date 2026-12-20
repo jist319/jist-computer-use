@@ -19,12 +19,46 @@
 
 ---
 
-**JistComputerUse**（简称 **JCU**，ID：`jist-computer-use`）是面向 **Linux、Windows 10/11 与 macOS 13+** 三大桌面操作系统的零 CDP 隐形拟人操控引擎，原生支持 **Google Antigravity、Claude Code、Claude Desktop、OpenAI Codex CLI、Cursor、Windsurf、Gemini CLI、VS Code Copilot、Cline / Roo Code、OpenClaw、Dify、Coze、n8n** 等几乎所有 AI Agent。它将 **三端独立后台桌面（含实时画中画监控与一键接管）**、**本地 ONNX `RapidOCR` 结构化屏幕 DOM**、**Google `gemini-decision-2` L1/L2 毫秒级零输出 Token 视觉小脑** 与 **自研人体运动学物理键鼠轨迹引擎** 合为一炉——既能零打扰后台全速跑通多平台发布与数据采集，又彻底杜绝浏览器 CDP / WebDriver 注入痕迹。
+**JistComputerUse**（简称 **JCU**，ID：`jist-computer-use`）是面向 **Linux、Windows 10/11 与 macOS 13+** 三大桌面操作系统的零 CDP 隐形拟人操控引擎，原生支持 **Google Antigravity、Claude Code、Claude Desktop、OpenAI Codex CLI、Cursor、Windsurf、Gemini CLI、VS Code Copilot、Cline / Roo Code、OpenClaw、Dify、Coze、n8n** 等几乎所有 AI Agent。它将 **三端独立后台桌面（含 120 FPS 实时画中画监控与一键接管）**、**本地 ONNX `RapidOCR` 结构化屏幕 DOM**、**Google `gemini-decision-2` L1/L2 毫秒级零输出 Token 视觉小脑** 与 **自研人体运动学物理键鼠轨迹引擎** 合为一炉——既能零打扰后台全速跑通多平台发布与数据采集，又彻底杜绝浏览器 CDP / WebDriver 注入痕迹。
+
+<p align="center">
+  <img src="assets/demo.gif" alt="JistComputerUse v3.0 核心优势演示视频" width="100%" />
+</p>
+<p align="center">
+  <sub>🎬 核心优势动态演示：① 10x 极速与零风控对比 · ② L1/L2 毫秒级混合视觉 · ③ 120FPS 后台隔离桌面与真人手腕弧线轨迹 · ④ 三端 & 全 Agent 一键接入（<a href="assets/demo.mp4">点击查看 720p 高清 MP4 原片</a>）</sub>
+</p>
+
+---
+
+## 🤖 给 AI Agent 的一键自动安装与配置提示词（推荐）
+
+无需手动敲命令——**直接复制下面这段提示词，粘贴发给你正在使用的任何 AI Agent**（Antigravity、Claude Code、Codex CLI、Cursor、Windsurf、OpenClaw、Cline 等），你的 AI 会自动帮你装好环境、注入提速规则，并在缺少配置项时主动引导你一步配齐：
+
+```text
+请帮我在本机安装并配置好 JistComputerUse (https://github.com/jist319/jist-computer-use.git)：
+1. 将仓库克隆到合适目录，创建 Python 虚拟环境并执行 `pip install -e ".[dev]"`（如果是 Debian/Ubuntu Linux，请先检查并提示安装 xdotool wmctrl xclip x11-utils tigervnc-standalone-server tigervnc-viewer openbox xcompmgr xdg-dbus-proxy）。
+2. 运行虚拟环境中的 `jcu install --agent auto`，自动把 jist-computer-use 的 MCP 服务和高速防风控 Skill/Rules 注入到我当前机器已安装的 AI Agent 中。
+3. 运行 `jcu doctor` 检查环境状态，并主动检查我是否还缺少以下关键配置，逐项引导我完成：
+   - 【视觉决策模型 API Key】：检查 `.env` 中是否已配置 `GEMINI_API_KEY`（用于驱动 gemini-decision-2 毫秒级零输出 Token 定位）。如果未配置，请把获取地址 https://aistudio.google.com/apikey 发给我，等我把 Key 发给你后帮我写入 `.env`（保存即热生效，无需重启 MCP）。
+   - 【系统权限】：如果是 macOS 且辅助功能（Accessibility）或屏幕录制（Screen Recording）未授权，请提示我去「系统设置 -> 隐私与安全性」勾选当前终端/IDE；如果是 Windows/macOS 且我希望启用完全不碰主屏鼠标的后台隔离桌面，请告诉我可以按需运行 `scripts/agent_desktop_windows.ps1 -Action setup` 或 `sudo bash scripts/agent_desktop_macos.sh setup`。
+4. 全部验证 READY 后，提醒我刷新一次当前 IDE/Agent 的 MCP Servers 即可开始使用。
+```
+
+---
+
+## 🔑 下载后需要配置什么？（配置清单说明）
+
+| 配置项 | 是否必配 | 作用与配置引导 |
+| :--- | :--- | :--- |
+| **`GEMINI_API_KEY`**<br/>（视觉决策模型 API） | **强烈推荐**<br/>（语义定位必配） | 用于驱动 **`gemini-decision-2`** 反射视觉小脑（L1 纯文本匹配 `~100ms` 零图片上传 + L2 `15x15` 视觉网格精定位 `~280ms`，**全程 0 输出 Token**）。<br/>👉 **获取方式**：前往 **[Google AI Studio](https://aistudio.google.com/apikey)** 创建 API Key。<br/>👉 **配置方式**：复制 `.env.example` 为 `.env`（或放入 `~/.config/jist-computer-use/.env` / Windows `%APPDATA%\JistComputerUse\.env`），填入 `GEMINI_API_KEY=你的Key`，**保存即热生效，无需重启 MCP**！<br/>💡 *智能引导兜底：通过 `jcu install` 注入规则后，若忘记配置，你的 AI 会在首次调用时自动发链接引导你填写；未配 Key 时纯本地 `get_screen_map` + `click_element`（`RapidOCR`）依然可离线使用。* |
+| **Linux X11 / TigerVNC 组件** | Linux 必配 | 安装 `xdotool wmctrl xclip tigervnc-standalone-server openbox` 后，首次调用自动唤醒 `:99` `120 FPS` 独立后台虚拟桌面与零拷贝画中画监控窗。 |
+| **macOS 辅助功能与屏幕录制权限** | macOS 必配 | macOS 首次操控需在 **「系统设置 -> 隐私与安全性」** 中为你的终端或 Agent IDE 勾选 **辅助功能（Accessibility）** 与 **屏幕录制（Screen Recording）**（运行 `jcu doctor` 可一键检测状态）。 |
+| **Windows / macOS 后台隔离桌面** | 选配增强 | 默认主桌面模式零配置开箱即用（自带物理手摇鼠标自动礼让保护）；如需和 Linux `:99` 一样彻底隔离主屏幕光标，可按需运行一次管理员初始化脚本开启 Windows `JCUAgent` 多会话后台 RDP 或 macOS `jcu_agent` 副账户后台 VNC。 |
 
 ## 核心架构特性
 
-1. **三端独立后台隔离桌面 + 实时画中画监控与一键接管（`isolated_desktop.py` / `/monitor`）**：
-   - **Linux (`:99`)**：独立后台 `2560x1600x24` `TigerVNC (:99)` + `Openbox` + Vulkan GPU 加速独立 Chrome + 60 FPS POSIX MIT-SHM 零拷贝画中画悬浮窗（`agent_monitor.py`）。
+1. **三端独立后台隔离桌面 + 120 FPS 实时画中画监控与一键接管（`isolated_desktop.py` / `/monitor`）**：
+   - **Linux (`:99`)**：独立后台 `2560x1600x24` `TigerVNC (:99)` + `Openbox` + Vulkan GPU 加速独立 Chrome + **120 FPS** POSIX MIT-SHM 零拷贝画中画悬浮窗（`agent_monitor.py`）。
    - **Windows (`win32:rdp`)**：本地多会话后台 Loopback RDP 桌面（`JCUAgent` 独立 Windows GUI 会话，`agent_desktop_windows.ps1`）+ HTML5 Canvas 实时画中画接管窗，主桌面鼠标焦点 100% 零干扰（主桌面直连模式下亦自带物理手摇鼠标自动礼让保护）。
    - **macOS (`macos:vnc`)**：macOS 副账户快速用户切换 + 原生 Screen Sharing 后台会话（`jcu_agent`，`agent_desktop_macos.sh`）+ HTML5 Canvas 画中画接管窗，主桌面光标零冲突。
    - **跨进程锁并发安全与自动休眠**：POSIX `flock` / Windows `msvcrt` 跨会话互斥锁、按 Chrome Profile 单窗口标签复用与陈旧窗口自动轮换、闲置 25 分钟自动休眠释放内存。
@@ -47,7 +81,7 @@
 
 ```text
 JistComputerUse/
-├── assets/                     # JistComputerUse 品牌视觉资产（banner.jpg / logo.jpg / icon.svg / icon.png）
+├── assets/                     # 品牌视觉与核心优势演示视频（banner.jpg / demo.gif / demo.mp4 / logo.jpg / icon.*）
 ├── AGENTS.md                   # Antigravity 工作区级工程规范
 ├── LICENSE                     # MIT 开源许可证
 ├── ROADMAP.md                  # 版本演进路线图
@@ -70,7 +104,7 @@ JistComputerUse/
 │   └── mcp_server.py           # MCPServer("jist-computer-use") 与 22 个工具封装
 ├── scripts/
 │   ├── agent_desktop.sh        # :99 后台 TigerVNC 桌面与 Vulkan Chrome 生命周期管理器
-│   ├── agent_monitor.py        # 60 FPS XShm 零拷贝画中画悬浮监控窗与原地接管
+│   ├── agent_monitor.py        # 120 FPS XShm 零拷贝画中画悬浮监控窗与原地接管
 │   ├── sync_chrome_google.py   # 宿主机 Chrome Google/YouTube 登录态无损同步工具
 │   ├── doctor.py               # X11、依赖二进制、API Key、轨迹与 MCP 注册一键自检
 │   ├── install_customizations.py # 一键挂载全局 Rule & Skill 软链接至 ~/.gemini/config/
@@ -143,7 +177,7 @@ GEMINI_API_KEY=你的_Gemini_API_Key
 三端独立后台隔离桌面（零抢占主屏幕物理鼠标）运维命令：
 
 ```bash
-# Linux (:99 TigerVNC + 60FPS GTK3/XShm 画中画悬浮窗)
+# Linux (:99 TigerVNC + 120FPS GTK3/XShm 画中画悬浮窗)
 ./scripts/agent_desktop.sh status
 ./scripts/agent_desktop.sh monitor
 ./scripts/agent_desktop.sh view

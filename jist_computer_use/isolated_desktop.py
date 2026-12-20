@@ -1,7 +1,7 @@
 """Cross-platform Isolated Background Desktop manager (Linux `:99`, Windows RDP, macOS VNC).
 
 Provides zero-cursor-interference background GUI execution across all 3 operating systems:
-- **Linux (`:99`)**: `TigerVNC (:99)` + `Openbox` + GTK3/XShm 60 FPS `agent_monitor.py` (`scripts/agent_desktop.sh`).
+- **Linux (`:99`)**: `TigerVNC (:99)` + `Openbox` + GTK3/XShm 120 FPS `agent_monitor.py` (`scripts/agent_desktop.sh`).
 - **Windows (`win32:rdp`)**: Secondary local Windows user (`JCUAgent`) running an isolated background
   loopback RDP GUI session (`127.0.0.1`) with an in-session `jcu serve` worker (`127.0.0.1:8766`) and
   compact Chrome `--app` HTML5 Canvas PiP takeover monitor (`scripts/agent_desktop_windows.ps1`).
@@ -212,7 +212,7 @@ def get_isolated_desktop_status() -> dict[str, Any]:
             out = proc.stdout.strip()
         return {
             "platform": "linux",
-            "mechanism": "TigerVNC (:99) + Openbox + GTK3 XShm 60FPS PiP",
+            "mechanism": "TigerVNC (:99) + Openbox + GTK3 XShm 120FPS PiP",
             "running": "[RUNNING]" in out,
             "detail": out,
         }

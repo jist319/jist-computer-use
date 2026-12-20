@@ -24,7 +24,7 @@ This repository implements **`JistComputerUse`** (**`jist-computer-use`**, short
   - `mcp_server.py`: `MCPServer("jist-computer-use")` instance and all 22 tool wrappers (including `switch_display`).
 - `scripts/`:
   - `agent_desktop.sh`: Isolated `2560x1600x24` `TigerVNC (:99)` + `Openbox` + `xcompmgr` + `xdg-dbus-proxy` (`gnome-keyring` pass-through + Portal block) + NVIDIA Vulkan Chrome manager.
-  - `agent_monitor.py`: Non-focus-stealing `800x500` 60 FPS Zero-Copy XShm GTK3/Cairo Picture-in-Picture live monitor (`JCU · 后台 (:99)`) with brand icon, virtual cursor trail, and one-click takeover.
+  - `agent_monitor.py`: Non-focus-stealing `800x500` 120 FPS Zero-Copy XShm GTK3/Cairo Picture-in-Picture live monitor (`JCU · 后台 (:99)`) with brand icon, virtual cursor trail, and one-click takeover.
   - `sync_chrome_google.py`: Surgical online Google/YouTube cookie sync from host Chrome with DICE `AccountReconcilor` protection.
   - `doctor.py`: Non-intrusive X11, `GEMINI_API_KEY`, binary, trajectory, and MCP config health check.
   - `test_jev_vision.py`: Live X11 desktop Gemini Decision 2 (L1 pure-text + L2 `15x15` visual grid) benchmark (saves annotated preview to `logs/jev_last_preview.jpg` without moving cursor).

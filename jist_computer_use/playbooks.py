@@ -10,6 +10,14 @@ UNIVERSAL_RULE_MD = """# `jist-computer-use` (JistComputerUse v3.0) Universal Hi
 
 Whenever operating the desktop, Chrome browser, native GUI apps, or creator platforms (抖音, 小红书, 快手, B站, 视频号, X, YouTube) via **`jist-computer-use`** across **Linux, Windows, or macOS**:
 
+0. **First-Run Onboarding & Missing `GEMINI_API_KEY` / Permission Auto-Guidance (IMPORTANT)**:
+   - When `get_diagnostics`, `run_smart_flow`, `jev_inspect`, or `jev_autopilot` reports `GEMINI_API_KEY is not configured` (`api_key_configured: false`):
+     1) **Proactively guide the user in friendly plain language**: explain that `JistComputerUse` uses `GEMINI_API_KEY` to drive `gemini-decision-2` (L1 pure-text + L2 `15x15` visual grid reflex grounding, ~100ms, zero output tokens);
+     2) Give them the direct key creation URL: https://aistudio.google.com/apikey ;
+     3) Ask them to paste the key in chat (or save `GEMINI_API_KEY=<key>` into `.env`) and offer to write it into `.env` for them — **`.env` hot-reloads dynamically with ZERO MCP restart required!**
+     4) Let them know pure-local `get_screen_map()` + `click_element()` (local ONNX `RapidOCR`) works 100% offline even before configuring an API key.
+   - On **macOS**, if `macos_permissions.accessibility` or `screen_recording` is `false`, guide the user to grant **Accessibility (辅助功能)** and **Screen Recording (屏幕录制)** to their Terminal / Agent IDE in `System Settings -> Privacy & Security`.
+
 1. **Batch 6-12 Semantic Steps in ONE `run_smart_flow(screenshot_after=false)` Call**:
    - Do NOT bounce single-step `screenshot -> think -> click` across 10 LLM turns (`30-60s/step`).
    - Chain `locate_and_click`, `locate_and_fill`, `locate_and_hover`, `wait_until_text`, and `scroll_to_text` in ONE `run_smart_flow(screenshot_after=false)` call!
