@@ -28,7 +28,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-if sys.platform == "win32":
+_IS_WINDOWS_KERNEL = os.name == "nt"
+
+if _IS_WINDOWS_KERNEL:
     import ctypes
     import msvcrt
 
@@ -78,7 +80,7 @@ def get_lock_dir(override_dir: Path | None = None) -> Path:
                 safe_user = re.sub(r"[^A-Za-z0-9_.-]+", "_", getpass.getuser() or "user")
                 base = Path(tempfile.gettempdir()) / f"jcu_{safe_user}"
     base.mkdir(parents=True, exist_ok=True)
-    if sys.platform != "win32":
+    if not _IS_WINDOWS_KERNEL:
         try:
             os.chmod(base, 0o700)
         except OSError:
@@ -101,8 +103,8 @@ def _activity_file_path(display: str, lock_dir: Path | None = None) -> Path:
 def is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
-    if sys.platform == "win32":
-        # Avoid os.kill(pid, 0) on Windows (can dispatch CTRL_C_EVENT); query Win32 kernel handle safely
+    if _IS_WINDOWS_KERNEL:
+        # Never call os.kill(pid, 0) on Windows NT (0 == CTRL_C_EVENT!)
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
         kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
@@ -130,7 +132,7 @@ def is_pid_alive(pid: int) -> bool:
 
 def _try_lock_fd_nonblocking(fd: int) -> None:
     """Acquire an exclusive non-blocking OS file lock on `fd` (raises BlockingIOError/OSError if busy)."""
-    if sys.platform == "win32":
+    if _IS_WINDOWS_KERNEL:
         os.lseek(fd, 0, os.SEEK_SET)
         if os.fstat(fd).st_size == 0:
             os.write(fd, b"1")
@@ -145,7 +147,7 @@ def _try_lock_fd_nonblocking(fd: int) -> None:
 
 def _unlock_fd(fd: int) -> None:
     """Release an OS file lock acquired by `_try_lock_fd_nonblocking`."""
-    if sys.platform == "win32":
+    if _IS_WINDOWS_KERNEL:
         try:
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[union-attr]

@@ -76,6 +76,7 @@ def test_build_chrome_launch_command_virtual_vs_host(tmp_path: Path, monkeypatch
         desktop_ops.SETTINGS,
         host_display=":1",
         virtual_chrome_user_data_dir=profile_dir,
+        virtual_chrome_gpu_flags="--ozone-platform=x11 --use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist",
     )
     monkeypatch.setattr(desktop_ops, "SETTINGS", patched)
     monkeypatch.setattr(x11_driver, "SETTINGS", patched)

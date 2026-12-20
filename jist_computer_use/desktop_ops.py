@@ -394,12 +394,15 @@ def list_windows_data() -> dict[str, Any]:
 
     windows: list[dict[str, Any]] = []
     if wmctrl_bin and os.path.exists(wmctrl_bin):
-        raw = subprocess.check_output(
-            [wmctrl_bin, "-l", "-p", "-G", "-x"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=2.0,
-        )
+        try:
+            raw = subprocess.check_output(
+                [wmctrl_bin, "-l", "-p", "-G", "-x"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            )
+        except Exception:
+            raw = ""
         for line in raw.splitlines():
             parts = line.split(None, 9)
             if len(parts) < 9:
