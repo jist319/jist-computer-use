@@ -48,6 +48,9 @@ def test_is_virtual_display(monkeypatch) -> None:
 
 
 def test_dotenv_display_config_loading(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.delenv("JCU_DISPLAY", raising=False)
     monkeypatch.delenv("JCU_HOST_DISPLAY", raising=False)
     monkeypatch.delenv("JCU_AUTO_START_VIRTUAL_DISPLAY", raising=False)
