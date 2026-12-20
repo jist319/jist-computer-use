@@ -23,7 +23,7 @@
 
 ---
 
-**JistComputerUse** (**JCU**, ID: `jist-computer-use`) is a high-speed, zero-CDP, human-trajectory desktop automation engine for **Linux, Windows 10/11, and macOS 13+**, built to work across **every major AI Agent** — including **Google Antigravity, Claude Code, Claude Desktop, OpenAI Codex CLI, Cursor, Windsurf, Gemini CLI, VS Code Copilot, Cline / Roo Code, OpenClaw, Dify, Coze, and n8n**.
+**JistComputerUse** (**JCU**, ID: `jist-computer-use`) is a high-speed, zero-CDP, human-trajectory desktop automation engine for **Linux, Windows 10/11, and macOS 13+**, built to work across **every major AI Agent** — including **Google Antigravity, Claude Code, Claude Desktop, OpenAI Codex CLI, Cursor, Windsurf, Gemini CLI, VS Code Copilot, Cline, Roo Code, Trae, OpenClaw, Dify, Coze, and n8n**.
 
 It unifies **3-OS Isolated Background Desktops (with 120 FPS Picture-in-Picture monitoring & one-click takeover)**, **Local ONNX `RapidOCR` Structured Screen DOM**, **Google `gemini-decision-2` L1/L2 Zero-Output-Token Reflex Grounding**, and **Native Biomechanical Mouse & Keyboard Kinematics** — delivering **5–12x faster** multi-step execution in background RAM with **100% zero browser CDP / WebDriver fingerprints**.
 
@@ -38,16 +38,19 @@ It unifies **3-OS Isolated Background Desktops (with 120 FPS Picture-in-Picture 
 
 ## 🤖 One-Click Setup Prompt for Any AI Agent (Recommended)
 
-Skip manual terminal setup — **copy the prompt below and paste it directly into any AI Agent you use** (Antigravity, Claude Code, Codex CLI, Cursor, Windsurf, OpenClaw, Cline, etc.). Your AI will install JistComputerUse, inject the high-speed playbooks, and interactively guide you through any missing API key or OS permission:
+Skip manual terminal setup — **copy the prompt below and paste it directly into any AI Agent you use** (Antigravity, Claude Code, Codex CLI, Cursor, Windsurf, Trae, OpenClaw, Cline, Roo Code, etc.). Your AI will auto-detect your OS (Windows / macOS / Linux distro), install JistComputerUse, inject the high-speed playbooks, and interactively guide you through any missing API key or OS permission:
 
 ```text
-Please install and configure JistComputerUse (https://github.com/jist319/jist-computer-use.git) on my machine:
-1. Clone the repository into an appropriate directory, create a Python virtual environment, and run `pip install -e ".[dev]"` (if I am on Debian/Ubuntu Linux, first check and prompt to install: xdotool wmctrl xclip x11-utils tigervnc-standalone-server tigervnc-viewer openbox xcompmgr xdg-dbus-proxy).
-2. Run `jcu install --agent auto` from the virtual environment to automatically register the `jist-computer-use` MCP server and inject the high-speed anti-risk-control Skills/Rules into all detected AI Agents on my machine.
-3. Run `jcu doctor` to verify the environment, and proactively check & guide me step-by-step through any missing configuration:
-   - [Decision Model API Key]: Check whether `GEMINI_API_KEY` is set in `.env` (used by `gemini-decision-2` for ~100ms zero-output-token L1/L2 UI localization). If missing, share https://aistudio.google.com/apikey with me, ask me to paste my key in chat, and write it into `.env` (which hot-reloads immediately without restarting MCP).
-   - [OS Permissions & Optional Isolated Desktop]: On macOS, if Accessibility or Screen Recording is not granted, guide me to enable them for my Terminal/IDE in "System Settings -> Privacy & Security". On Windows or macOS, let me know I can optionally run `scripts/agent_desktop_windows.ps1 -Action setup` or `sudo bash scripts/agent_desktop_macos.sh setup` if I want a zero-cursor-interference background desktop.
-4. Once `jcu doctor` reports READY, remind me to refresh MCP Servers in my IDE/Agent so we can start.
+Please auto-detect my OS (Windows / macOS / Linux) and install & configure JistComputerUse (https://github.com/jist319/jist-computer-use.git) on my machine:
+1. Clone the repository into an appropriate directory and create a Python virtual environment `.venv`:
+   - On Linux / macOS: run `.venv/bin/pip install -e ".[dev]"`;
+   - On Windows PowerShell: run `.\.venv\Scripts\pip install -e ".[dev]"`.
+2. Run `jcu install --agent auto` from `.venv` (`.\.venv\Scripts\jcu install --agent auto` on Windows) to automatically register the `jist-computer-use` MCP server and inject the high-speed anti-risk-control Skills/Rules into all detected AI Agents on my machine.
+3. Run `jcu doctor` to inspect my environment and guide me step-by-step through any remaining items:
+   - [Linux System Packages]: If Linux X11/TigerVNC helpers (`xdotool`, `wmctrl`, `xclip`, `tigervnc`, `openbox`) are missing, use the distro-specific install command (`apt` / `dnf` / `pacman` / `zypper`) printed by `jcu doctor`.
+   - [Decision Model API Key]: If `GEMINI_API_KEY` is not configured yet (used by `gemini-decision-2` for ~100ms zero-output-token L1/L2 UI localization), share https://aistudio.google.com/apikey with me, wait for me to paste my key in chat, and save it cleanly in UTF-8 via `jcu config --set-key <MY_KEY>` (hot-reloads immediately without restarting MCP).
+   - [macOS Permissions & Optional Isolated Desktop]: On macOS, if Accessibility or Screen Recording is `false`, run `jcu doctor --open-permissions` to pop open the exact "System Settings -> Privacy & Security" pane so I can toggle my Terminal/IDE on. On Windows Pro or macOS, mention that host-desktop mode works immediately out of the box, or I can optionally run `scripts/agent_desktop_windows.ps1 -Action setup` (Admin PowerShell) or `sudo bash scripts/agent_desktop_macos.sh setup` for a zero-cursor-interference background desktop.
+4. Re-run `jcu doctor` to confirm everything is READY, then remind me to refresh MCP Servers in my IDE/Agent so we can start.
 ```
 
 ---
@@ -72,7 +75,7 @@ Please install and configure JistComputerUse (https://github.com/jist319/jist-co
    - **Cross-Process Concurrency & Idle Hibernation**: Reentrant OS file mutex (`fcntl.flock` on POSIX / `msvcrt.locking` on Windows), single-window-per-profile Chrome tab reuse & >10m stale tab rotation, cooperative lock yielding during uploads, and automatic 25-minute idle Chrome hibernation.
 
 2. **4-in-1 Universal AI Agent Integration (`jcu install` / `stdio MCP` / `CLI` / `OpenAPI 3.1`)**
-   - **`jcu install --agent auto|all`**: Auto-detects and non-destructively configures **9 major AI Agents** (Antigravity, Claude Code, Claude Desktop, OpenAI Codex CLI, Cursor, Windsurf, Gemini CLI, VS Code Copilot, Cline / Roo Code) with both MCP server entries and agent-native playbooks (`SKILL.md` / `.mdc` / `instructions.md`).
+   - **`jcu install --agent auto|all`**: Auto-detects and non-destructively configures **11 major AI Agents** (Antigravity, Claude Code, Claude Desktop, OpenAI Codex CLI, Cursor, Windsurf, Gemini CLI, VS Code Copilot, Cline, Roo Code, Trae) with both MCP server entries and agent-native playbooks (`SKILL.md` / `.mdc` / `instructions.md`).
    - **Protocol-Embedded Playbooks**: Built-in MCP `Prompts` and `Resources` (`jcu://playbook/*`) deliver `run_smart_flow` batching best practices over the MCP wire to any standard client.
    - **Full `jcu` CLI + `jcu serve` OpenAPI 3.1 / Streamable HTTP Server**: Terminal agents (OpenClaw, Aider, SWE-agent) invoke `jcu map` / `jcu click` / `jcu flow` directly, while Dify, Coze, n8n, LangGraph, and Dockerized agents import `http://127.0.0.1:8765/openapi.json` or connect to `/mcp`.
 
@@ -117,7 +120,7 @@ JistComputerUse/
 │   ├── decision_client.py      # Gemini Decision 2 (L1 pure-text + L2 15x15 visual grid) client & SiteMemoryStore
 │   ├── smart_flow.py           # Closed-loop run_smart_flow / jev_autopilot / click_element execution engine
 │   ├── batch.py                # Deterministic multi-step run_batch engine
-│   ├── installer.py            # Universal 9-Agent MCP & Skill/Rule auto-installer (jcu install)
+│   ├── installer.py            # Universal 11-Agent MCP & Skill/Rule auto-installer (jcu install)
 │   ├── cli.py                  # Full subcommand CLI (jcu mcp / doctor / install / serve / map / click / flow / ...)
 │   ├── http_server.py          # Streamable HTTP MCP + OpenAPI 3.1 REST + HTML5 Canvas Live PiP Monitor (/monitor)
 │   ├── playbooks.py            # Built-in high-speed playbooks & AI onboarding auto-guidance rules

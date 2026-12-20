@@ -115,7 +115,7 @@ def test_universal_multi_agent_installer_all_9_agents(tmp_path: Path) -> None:
             gemini_api_key="AIzaSy_dummy_installer_test",
         )
         assert res["ok"] is True
-        assert len(res["installed_agents"]) == len(SUPPORTED_AGENTS) == 9
+        assert len(res["installed_agents"]) == len(SUPPORTED_AGENTS) == 11
 
         # Verify Cursor .mdc frontmatter
         cursor_mdc = (home / ".cursor" / "rules" / "jist-computer-use.mdc").read_text(encoding="utf-8")
@@ -165,7 +165,37 @@ def test_http_openapi_and_web_pip_monitor_endpoints() -> None:
     assert "version" in r_diag.json()
 
 
-def test_cli_entrypoints(capsys) -> None:
+def test_cli_entrypoints(capsys, tmp_path: Path, monkeypatch) -> None:
+    from jist_computer_use import config as cfg_mod
+    from jist_computer_use.cli import write_env_key
+
+    # Verify parse_dotenv_file handles Windows PowerShell UTF-16LE BOM and Notepad UTF-8 BOM without crashing
+    utf16_env = tmp_path / ".env.utf16"
+    utf16_env.write_bytes("GEMINI_API_KEY=AIza_from_powershell_utf16\r\nJCU_DISPLAY=auto\r\n".encode("utf-16"))
+    assert cfg_mod.parse_dotenv_file(utf16_env)["GEMINI_API_KEY"] == "AIza_from_powershell_utf16"
+
+    utf8_bom_env = tmp_path / ".env.utf8bom"
+    utf8_bom_env.write_bytes(b"\xef\xbb\xbfGEMINI_API_KEY=AIza_from_utf8_bom\r\n")
+    assert cfg_mod.parse_dotenv_file(utf8_bom_env)["GEMINI_API_KEY"] == "AIza_from_utf8_bom"
+
+    # Verify _resolve_smart_default_display prevents Linux `:99` from leaking onto Windows/macOS
+    monkeypatch.setattr(cfg_mod.sys, "platform", "win32")
+    assert cfg_mod._resolve_smart_default_display(":99", "win32:console") == "win32:console"
+    assert cfg_mod._resolve_smart_default_display("auto", "win32:console") == "win32:console"
+    assert cfg_mod._resolve_smart_default_display("win32:rdp", "win32:console") == "win32:rdp"
+
+    monkeypatch.setattr(cfg_mod.sys, "platform", "darwin")
+    assert cfg_mod._resolve_smart_default_display(":99", "macos:console") == "macos:console"
+    assert cfg_mod._resolve_smart_default_display("macos:vnc", "macos:console") == "macos:vnc"
+
+    env_file = tmp_path / ".env"
+    # Simulate PowerShell UTF-16LE BOM .env file and verify write_env_key converts cleanly to UTF-8
+    env_file.write_bytes("JCU_LOG_LEVEL=INFO\r\n".encode("utf-16"))
+    write_env_key("AIzaSy_utf8_clean_key", env_path=env_file)
+    txt = env_file.read_text(encoding="utf-8")
+    assert "GEMINI_API_KEY=AIzaSy_utf8_clean_key" in txt
+    assert "JCU_DISPLAY=auto" in txt
+
     assert cli_main(["--version"]) == 0
     out_ver = capsys.readouterr().out
     assert "jist-computer-use 3." in out_ver

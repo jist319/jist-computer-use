@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import getpass
 import os
+import shutil
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -17,7 +18,36 @@ def _default_host_display() -> str:
         return "win32:console"
     if sys.platform == "darwin":
         return "macos:console"
-    return os.environ.get("DISPLAY", "").strip() or ":1"
+    return os.environ.get("DISPLAY", "").strip() or ":0"
+
+
+def _resolve_smart_default_display(raw_display: str, host_display: str) -> str:
+    """Resolve `JCU_DISPLAY` safely so `:99` in `.env` never breaks Windows/macOS, and `auto` picks `:99` on Linux when TigerVNC is installed."""
+    cleaned = (raw_display or "").strip()
+    low = cleaned.lower()
+
+    if sys.platform == "win32":
+        if not cleaned or low == "auto" or cleaned.startswith(":"):
+            return "win32:console"
+        return cleaned
+
+    if sys.platform == "darwin":
+        if not cleaned or low == "auto" or cleaned.startswith(":"):
+            return "macos:console"
+        return cleaned
+
+    # Linux
+    if not cleaned or low == "auto":
+        has_vnc = bool(
+            shutil.which("Xtigervnc") or os.path.exists(os.path.expanduser("~/.local/bin/Xtigervnc"))
+        )
+        has_ob = bool(
+            shutil.which("openbox") or os.path.exists(os.path.expanduser("~/.local/bin/openbox"))
+        )
+        if has_vnc and has_ob:
+            return ":99"
+        return host_display
+    return cleaned
 
 
 def _default_agent_chrome_dir() -> Path:
@@ -67,13 +97,19 @@ _INITIAL_HOST_DISPLAY = _default_host_display()
 
 
 def parse_dotenv_file(env_path: Path) -> dict[str, str]:
-    """Parse key=value entries from a .env file without mutating os.environ."""
+    """Parse key=value entries from a .env file (UTF-8, UTF-8-BOM, or Windows PowerShell UTF-16) without mutating os.environ."""
     values: dict[str, str] = {}
     if not env_path.is_file():
         return values
     try:
-        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
+        raw_bytes = env_path.read_bytes()
+        text = ""
+        if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+            text = raw_bytes.decode("utf-16", errors="replace")
+        else:
+            text = raw_bytes.decode("utf-8-sig", errors="replace")
+        for raw_line in text.splitlines():
+            line = raw_line.strip().lstrip("\ufeff")
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, _, val = line.partition("=")
@@ -81,7 +117,7 @@ def parse_dotenv_file(env_path: Path) -> dict[str, str]:
             val = val.strip().strip("'").strip('"')
             if key:
                 values[key] = val
-    except OSError:
+    except (OSError, UnicodeError):
         pass
     return values
 
@@ -248,9 +284,15 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
     raw_log_dir = _env_str("JCU_LOG_DIR")
     log_dir = Path(raw_log_dir).expanduser().resolve() if raw_log_dir else _default_log_dir()
 
-    default_display = _env_str("JCU_DISPLAY")
+    raw_default_display = _env_str("JCU_DISPLAY")
     host_display = _env_str("JCU_HOST_DISPLAY") or _INITIAL_HOST_DISPLAY
-    if default_display and sys.platform.startswith("linux") and default_display.startswith(":"):
+    default_display = _resolve_smart_default_display(raw_default_display, host_display)
+    if (
+        raw_default_display
+        and raw_default_display.lower() != "auto"
+        and sys.platform.startswith("linux")
+        and default_display.startswith(":")
+    ):
         os.environ["DISPLAY"] = default_display
 
     raw_chrome_dir = _env_str("JCU_CHROME_USER_DATA_DIR")

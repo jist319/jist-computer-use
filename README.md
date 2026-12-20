@@ -23,7 +23,7 @@
 
 ---
 
-**JistComputerUse**（简称 **JCU**，ID：`jist-computer-use`）是面向 **Linux、Windows 10/11 与 macOS 13+** 三大桌面操作系统的零 CDP 隐形拟人操控引擎，原生支持 **Google Antigravity、Claude Code、Claude Desktop、OpenAI Codex CLI、Cursor、Windsurf、Gemini CLI、VS Code Copilot、Cline / Roo Code、OpenClaw、Dify、Coze、n8n** 等几乎所有 AI Agent。它将 **三端独立后台桌面（含 120 FPS 实时画中画监控与一键接管）**、**本地 ONNX `RapidOCR` 结构化屏幕 DOM**、**Google `gemini-decision-2` L1/L2 毫秒级零输出 Token 视觉小脑** 与 **自研人体运动学物理键鼠轨迹引擎** 合为一炉——既能零打扰后台全速跑通多平台发布与数据采集，又彻底杜绝浏览器 CDP / WebDriver 注入痕迹。
+**JistComputerUse**（简称 **JCU**，ID：`jist-computer-use`）是面向 **Linux、Windows 10/11 与 macOS 13+** 三大桌面操作系统的零 CDP 隐形拟人操控引擎，原生支持 **Google Antigravity、Claude Code、Claude Desktop、OpenAI Codex CLI、Cursor、Windsurf、Gemini CLI、VS Code Copilot、Cline、Roo Code、Trae、OpenClaw、Dify、Coze、n8n** 等几乎所有 AI Agent。它将 **三端独立后台桌面（含 120 FPS 实时画中画监控与一键接管）**、**本地 ONNX `RapidOCR` 结构化屏幕 DOM**、**Google `gemini-decision-2` L1/L2 毫秒级零输出 Token 视觉小脑** 与 **自研人体运动学物理键鼠轨迹引擎** 合为一炉——既能零打扰后台全速跑通多平台发布与数据采集，又彻底杜绝浏览器 CDP / WebDriver 注入痕迹。
 
 <p align="center">
   <img src="assets/demo.gif" alt="JistComputerUse v3.0 核心优势演示视频" width="100%" />
@@ -36,16 +36,19 @@
 
 ## 🤖 给 AI Agent 的一键自动安装与配置提示词（推荐）
 
-无需手动敲命令——**直接复制下面这段提示词，粘贴发给你正在使用的任何 AI Agent**（Antigravity、Claude Code、Codex CLI、Cursor、Windsurf、OpenClaw、Cline 等），你的 AI 会自动帮你装好环境、注入提速规则，并在缺少配置项时主动引导你一步配齐：
+无需手动敲命令——**直接复制下面这段提示词，粘贴发给你正在使用的任何 AI Agent**（Antigravity、Claude Code、Codex CLI、Cursor、Windsurf、Trae、OpenClaw、Cline、Roo Code 等），你的 AI 会自动识别你当前的操作系统（Windows / macOS / Linux 各发行版），装好环境、注入提速规则，并在遇到 API Key 或系统权限时主动引导你一步配齐：
 
 ```text
-请帮我在本机安装并配置好 JistComputerUse (https://github.com/jist319/jist-computer-use.git)：
-1. 将仓库克隆到合适目录，创建 Python 虚拟环境并执行 `pip install -e ".[dev]"`（如果是 Debian/Ubuntu Linux，请先检查并提示安装 xdotool wmctrl xclip x11-utils tigervnc-standalone-server tigervnc-viewer openbox xcompmgr xdg-dbus-proxy）。
-2. 运行虚拟环境中的 `jcu install --agent auto`，自动把 jist-computer-use 的 MCP 服务和高速防风控 Skill/Rules 注入到我当前机器已安装的 AI Agent 中。
-3. 运行 `jcu doctor` 检查环境状态，并主动检查我是否还缺少以下关键配置，逐项引导我完成：
-   - 【视觉决策模型 API Key】：检查 `.env` 中是否已配置 `GEMINI_API_KEY`（用于驱动 gemini-decision-2 毫秒级零输出 Token 定位）。如果未配置，请把获取地址 https://aistudio.google.com/apikey 发给我，等我把 Key 发给你后帮我写入 `.env`（保存即热生效，无需重启 MCP）。
-   - 【系统权限】：如果是 macOS 且辅助功能（Accessibility）或屏幕录制（Screen Recording）未授权，请提示我去「系统设置 -> 隐私与安全性」勾选当前终端/IDE；如果是 Windows/macOS 且我希望启用完全不碰主屏鼠标的后台隔离桌面，请告诉我可以按需运行 `scripts/agent_desktop_windows.ps1 -Action setup` 或 `sudo bash scripts/agent_desktop_macos.sh setup`。
-4. 全部验证 READY 后，提醒我刷新一次当前 IDE/Agent 的 MCP Servers 即可开始使用。
+请帮我在本机自动识别操作系统（Windows / macOS / Linux）并安装配置好 JistComputerUse (https://github.com/jist319/jist-computer-use.git)：
+1. 将仓库克隆到合适目录并创建 Python 虚拟环境 `.venv`：
+   - Linux / macOS 执行 `.venv/bin/pip install -e ".[dev]"`；
+   - Windows PowerShell 执行 `.\.venv\Scripts\pip install -e ".[dev]"`。
+2. 运行虚拟环境中的 `jcu install --agent auto`（Windows 为 `.\.venv\Scripts\jcu install --agent auto`），自动把 `jist-computer-use` 的 MCP 服务与高速防风控 Skill/Rules 注入到我本机已安装的 AI Agent 中。
+3. 运行 `jcu doctor` 检查跨平台环境状态，并按输出提示逐项引导我完成剩余配置：
+   - 【Linux 系统组件】：若检测到缺少 `xdotool`/`wmctrl`/`xclip`/`tigervnc`/`openbox`，请按 `jcu doctor` 给出的当前发行版命令（apt / dnf / pacman / zypper）提示或帮我安装。
+   - 【视觉决策模型 API Key】：若 `GEMINI_API_KEY` 未配置（用于驱动 `gemini-decision-2` 毫秒级零输出 Token 定位），请把获取地址 https://aistudio.google.com/apikey 发给我；等我把 Key 发到对话框后，请执行 `jcu config --set-key <我的Key>` 写入 UTF-8 `.env`（保存即热生效，无需重启 MCP）。
+   - 【macOS 系统权限 / 选配后台隔离桌面】：如果是 macOS 且辅助功能（Accessibility）或屏幕录制（Screen Recording）为 False，请执行 `jcu doctor --open-permissions` 自动帮我弹出「系统设置 -> 隐私与安全性」对应面板让我勾选当前终端/IDE；如果是 Windows 专业版或 macOS 且我想开启完全不碰主屏鼠标的后台隔离桌面，请告知可按需运行管理员 PowerShell `scripts/agent_desktop_windows.ps1 -Action setup` 或 `sudo bash scripts/agent_desktop_macos.sh setup`（默认主桌面模式无需此步即可直接使用）。
+4. 再次运行 `jcu doctor` 确认全部 READY 后，提醒我刷新一次当前 IDE/Agent 的 MCP Servers 即可开始使用。
 ```
 
 ---
@@ -67,7 +70,7 @@
    - **macOS (`macos:vnc`)**：macOS 副账户快速用户切换 + 原生 Screen Sharing 后台会话（`jcu_agent`，`agent_desktop_macos.sh`）+ HTML5 Canvas 画中画接管窗，主桌面光标零冲突。
    - **跨进程锁并发安全与自动休眠**：POSIX `flock` / Windows `msvcrt` 跨会话互斥锁、按 Chrome Profile 单窗口标签复用与陈旧窗口自动轮换、闲置 25 分钟自动休眠释放内存。
 2. **全生态 AI Agent 四合一通用接入（`jcu install` / `stdio MCP` / `CLI` / `OpenAPI`）**：
-   - **`jcu install --agent auto|all`**：一键自动识别当前系统的 **9 大主流 AI Agent**，无损合并写入 MCP 配置并同步注入专属格式的提速规则（`SKILL.md` / `.mdc` / `instructions.md`）。
+   - **`jcu install --agent auto|all`**：一键自动识别当前系统的 **11 大主流 AI Agent**，无损合并写入 MCP 配置并同步注入专属格式的提速规则（`SKILL.md` / `.mdc` / `instructions.md`）。
    - **协议内自携带提速手册**：内置 MCP `Prompts` 与 `Resources`（`jcu://playbook/*`），任何标准 MCP 客户端无需外部文件即可获知 `run_smart_flow` 批处理最佳实践。
    - **`jcu` 命令行模式 + `jcu serve` 本地 OpenAPI 3.1 / Streamable HTTP 服务**：无论是纯命令行 Agent（`jcu map` / `jcu click` / `jcu flow`），还是 Dify / Coze / n8n / LangGraph / Docker 容器内 Agent（导入 `http://127.0.0.1:8765/openapi.json` 或连接 `/mcp`），均可毫秒级驱动宿主机桌面。
 3. **本地 ONNX 屏幕 DOM + `gemini-decision-2` 双层极速定位（`60s -> ~0.5s`）**：
@@ -146,7 +149,7 @@ python3 -m venv .venv
 # 查看本机已检测到的 AI Agent 列表
 .venv/bin/jcu install --list
 
-# 自动为本机所有已安装的 Agent（Antigravity / Claude Code / Codex / Cursor / Windsurf / Claude Desktop / Gemini CLI / VS Code / Cline）注入配置
+# 自动为本机所有已安装的 Agent（Antigravity / Claude Code / Codex / Cursor / Windsurf / Claude Desktop / Gemini CLI / VS Code / Cline / Roo Code / Trae）注入配置
 .venv/bin/jcu install --agent auto
 
 # 或指定单个/全部 Agent

@@ -80,7 +80,11 @@ def default_host_chrome_user_data_dir(platform_name: str | None = None) -> Path:
     if plat == "windows":
         local_app = os.environ.get("LOCALAPPDATA", "").strip()
         base = Path(local_app) if local_app else (Path.home() / "AppData" / "Local")
-        return base / "Google" / "Chrome" / "User Data"
+        chrome_ud = base / "Google" / "Chrome" / "User Data"
+        edge_ud = base / "Microsoft" / "Edge" / "User Data"
+        if not chrome_ud.exists() and edge_ud.exists():
+            return edge_ud
+        return chrome_ud
     if plat == "macos":
         return Path.home() / "Library" / "Application Support" / "Google" / "Chrome"
     return Path.home() / ".config" / "google-chrome"
@@ -115,6 +119,11 @@ def find_chrome_binary(platform_name: str | None = None) -> str:
             / "Edge"
             / "Application"
             / "msedge.exe",
+            Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+            / "Microsoft"
+            / "Edge"
+            / "Application"
+            / "msedge.exe",
         ]
         for c in win_candidates:
             if c.is_file():
@@ -126,6 +135,8 @@ def find_chrome_binary(platform_name: str | None = None) -> str:
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             str(Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
             "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
         ]
         for c in mac_candidates:
             if os.path.exists(c):
@@ -138,6 +149,8 @@ def find_chrome_binary(platform_name: str | None = None) -> str:
         "/usr/bin/google-chrome-stable",
         "/usr/bin/chromium",
         "/usr/bin/chromium-browser",
+        "/usr/bin/microsoft-edge",
+        "/usr/bin/brave-browser",
     ]
     for c in linux_candidates:
         if os.path.exists(c):

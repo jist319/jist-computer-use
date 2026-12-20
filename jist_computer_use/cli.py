@@ -52,16 +52,110 @@ def _try_warm_daemon_request(
     return None
 
 
-def _cmd_doctor(as_json: bool = False) -> int:
+def _linux_package_install_hint() -> str:
+    import shutil
+
+    if shutil.which("apt-get") or shutil.which("apt"):
+        return "sudo apt update && sudo apt install -y xdotool wmctrl xclip x11-utils tigervnc-standalone-server tigervnc-viewer openbox xcompmgr xdg-dbus-proxy"
+    if shutil.which("dnf"):
+        return "sudo dnf install -y xdotool wmctrl xclip xorg-x11-utils tigervnc-server tigervnc openbox xcompmgr xdg-dbus-proxy"
+    if shutil.which("pacman"):
+        return "sudo pacman -S --needed xdotool wmctrl xclip xorg-xprop tigervnc openbox xcompmgr xdg-dbus-proxy"
+    if shutil.which("zypper"):
+        return "sudo zypper install -y xdotool wmctrl xclip xprop tigervnc openbox xdg-dbus-proxy"
+    return "Install via your distro package manager: xdotool wmctrl xclip xprop tigervnc openbox"
+
+
+def write_env_key(gemini_key: str, env_path: Path | None = None) -> Path:
+    """Write `GEMINI_API_KEY` into `.env` encoded as clean UTF-8 without BOM (prevents PowerShell UTF-16LE bugs)."""
+    from .config import PROJECT_ROOT, _default_user_config_dir
+
+    if env_path is not None:
+        target = env_path
+    elif (PROJECT_ROOT / "pyproject.toml").is_file() and os.access(PROJECT_ROOT, os.W_OK):
+        target = PROJECT_ROOT / ".env"
+    else:
+        cfg_dir = _default_user_config_dir()
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        target = cfg_dir / ".env"
+
+    lines: list[str] = []
+    if target.is_file():
+        raw_bytes = target.read_bytes()
+        for enc in ("utf-8-sig", "utf-16", "utf-8"):
+            try:
+                lines = raw_bytes.decode(enc).splitlines()
+                break
+            except UnicodeDecodeError:
+                continue
+
+    clean_key = gemini_key.strip().strip("'").strip('"')
+    replaced_key = False
+    has_display = False
+    out_lines: list[str] = []
+    for ln in lines:
+        stripped = ln.strip()
+        if stripped.startswith("GEMINI_API_KEY="):
+            out_lines.append(f"GEMINI_API_KEY={clean_key}")
+            replaced_key = True
+        else:
+            if stripped.startswith("JCU_DISPLAY="):
+                has_display = True
+            out_lines.append(ln)
+    if not replaced_key:
+        out_lines.insert(0, f"GEMINI_API_KEY={clean_key}")
+    if not has_display:
+        out_lines.append("JCU_DISPLAY=auto")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("\n".join(out_lines).rstrip() + "\n", encoding="utf-8")
+    return target
+
+
+def _cmd_doctor(as_json: bool = False, open_permissions: bool = False) -> int:
+    import subprocess
     from .mcp_server import collect_environment_diagnostics
 
     diag = collect_environment_diagnostics()
+    plat = diag.get("platform", "unknown")
+    x11 = diag.get("x11", {})
+    gem = diag.get("gemini_decision", {})
+    bins = diag.get("binaries", {})
+
+    remediations: list[str] = []
+    if plat == "linux":
+        missing_req = [b for b in ("xdotool", "wmctrl", "xclip") if not bins.get(b)]
+        if missing_req:
+            remediations.append(f"Install Linux X11 tools: {_linux_package_install_hint()}")
+    elif plat == "macos":
+        perms = x11.get("macos_permissions") or {}
+        if perms.get("accessibility") is False:
+            remediations.append(
+                'Grant macOS Accessibility: open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"'
+            )
+            if open_permissions:
+                subprocess.run(
+                    ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"],
+                    check=False,
+                )
+        if perms.get("screen_recording") is False:
+            remediations.append(
+                'Grant macOS Screen Recording: open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"'
+            )
+            if open_permissions:
+                subprocess.run(
+                    ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"],
+                    check=False,
+                )
+    if not gem.get("api_key_configured"):
+        remediations.append(
+            "Configure GEMINI_API_KEY (https://aistudio.google.com/apikey) via: jcu config --set-key YOUR_KEY"
+        )
+    diag["remediations"] = remediations
+
     if as_json:
         print(json.dumps(diag, ensure_ascii=False, indent=2))
     else:
-        plat = diag.get("platform", "unknown")
-        x11 = diag.get("x11", {})
-        gem = diag.get("gemini_decision", {})
         print(f"=== JistComputerUse (jist-computer-use) v{__version__} Doctor [{plat}] ===")
         print(
             f"[{'OK' if x11.get('connected') else 'WARN'}] Display        : {x11.get('display')} "
@@ -77,8 +171,12 @@ def _cmd_doctor(as_json: bool = False) -> int:
             f"[{'OK' if gem.get('api_key_configured') else 'WARN'}] Gemini Decision: "
             f"key={gem.get('api_key_preview')} (model={gem.get('model')}, grid={gem.get('l2_grid_size')})"
         )
-        print(f"[OK] Chrome Binary  : {diag.get('binaries', {}).get('google-chrome')}")
+        print(f"[OK] Browser Binary : {bins.get('google-chrome')}")
         print(f"[OK] Log Directory  : {diag.get('logs', {}).get('log_dir')}")
+        if remediations:
+            print("\n--- Recommended Setup Actions ---")
+            for r in remediations:
+                print(f"  -> {r}")
     return 0 if diag["x11"].get("connected") else 1
 
 
@@ -113,6 +211,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p_doc = sub.add_parser("doctor", help="Run cross-platform desktop, RapidOCR, & API health check")
     p_doc.add_argument("--json", action="store_true", help="Output raw JSON diagnostics")
+    p_doc.add_argument(
+        "--open-permissions",
+        action="store_true",
+        help="On macOS, open System Settings Privacy panes if Accessibility/Screen Recording is missing",
+    )
+
+    p_cfg = sub.add_parser("config", help="Safely write UTF-8 .env settings across Windows/macOS/Linux")
+    p_cfg.add_argument("--set-key", required=True, help="Save GEMINI_API_KEY into UTF-8 .env (hot-reloaded)")
 
     p_inst = sub.add_parser(
         "install",
@@ -184,7 +290,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if ns.subcmd == "doctor":
-        return _cmd_doctor(as_json=ns.json)
+        return _cmd_doctor(as_json=ns.json, open_permissions=ns.open_permissions)
+
+    if ns.subcmd == "config":
+        saved = write_env_key(ns.set_key)
+        print(f"[OK] Saved GEMINI_API_KEY into {saved} (UTF-8, hot-reloaded immediately)")
+        return 0
 
     if ns.subcmd == "install":
         from .installer import get_agent_specs, install_for_agents

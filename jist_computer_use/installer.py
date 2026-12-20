@@ -40,6 +40,8 @@ SUPPORTED_AGENTS: tuple[str, ...] = (
     "gemini-cli",
     "vscode",
     "cline",
+    "roo-code",
+    "trae",
 )
 
 
@@ -80,6 +82,14 @@ def get_agent_specs(home_dir: Path | None = None, platform_name: str | None = No
     vs_user = _vscode_user_dir(home, plat)
     claude_desk = _claude_desktop_dir(home, plat)
     cline_dir = vs_user / "globalStorage" / "saoudrizwan.claude-dev" / "settings"
+    roo_dir = vs_user / "globalStorage" / "rooveterinaryinc.roo-cline" / "settings"
+    if plat == "windows":
+        appdata = Path(os.environ.get("APPDATA", str(home / "AppData" / "Roaming")))
+        trae_dir = appdata / "Trae" / "User"
+    elif plat in ("darwin", "macos"):
+        trae_dir = home / "Library" / "Application Support" / "Trae" / "User"
+    else:
+        trae_dir = home / ".config" / "Trae" / "User"
 
     specs = [
         AgentTargetSpec(
@@ -150,10 +160,25 @@ def get_agent_specs(home_dir: Path | None = None, platform_name: str | None = No
         ),
         AgentTargetSpec(
             name="cline",
-            label="Cline / Roo Code (VS Code)",
+            label="Cline (VS Code)",
             detect_dir=cline_dir,
             mcp_config_path=cline_dir / "cline_mcp_settings.json",
             config_format="mcpServers_json",
+        ),
+        AgentTargetSpec(
+            name="roo-code",
+            label="Roo Code (VS Code)",
+            detect_dir=roo_dir,
+            mcp_config_path=roo_dir / "mcp_settings.json",
+            config_format="mcpServers_json",
+        ),
+        AgentTargetSpec(
+            name="trae",
+            label="Trae IDE",
+            detect_dir=trae_dir,
+            mcp_config_path=trae_dir / "mcp.json",
+            config_format="mcpServers_json",
+            rule_path=home / ".trae" / "rules" / "jist-computer-use.md",
         ),
     ]
     return {s.name: s for s in specs}
