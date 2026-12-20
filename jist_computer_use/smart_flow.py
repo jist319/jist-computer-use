@@ -1,4 +1,4 @@
-"""Closed-loop System-1 Gemini Decision 2 + RapidOCR + HumanMoveMouse execution engine.
+"""Closed-loop System-1 Gemini Decision 2 + RapidOCR + native human kinematics execution engine.
 
 Architecture:
 - Antigravity's main LLM (System 2) dispatches a high-level semantic step list ONCE.
@@ -372,7 +372,7 @@ def hover_screen_element(
     hover_ms: int = 380,
     refresh_map: bool = False,
 ) -> dict[str, Any]:
-    """Glide onto `[#element_id]` via 2D Gaussian HumanMoveMouse and dwell to trigger hover UIs."""
+    """Glide onto `[#element_id]` via 2D Gaussian human kinematics and dwell to trigger hover UIs."""
     snap = get_cached_screen_map()
     if snap is None:
         return {
@@ -1028,7 +1028,7 @@ def execute_smart_flow(
     telemetry: TelemetryLogger = TELEMETRY,
     frame_provider=capture_native_pil,
 ) -> dict[str, Any]:
-    """Execute a hybrid semantic (JEV) + physical (`HumanMoveMouse`) UI workflow locally."""
+    """Execute a hybrid semantic (Gemini Decision 2) + physical human-kinematics UI workflow locally."""
     vis_thresh = (
         min_visible_prob if min_visible_prob is not None else SETTINGS.jev_min_visible_prob
     )

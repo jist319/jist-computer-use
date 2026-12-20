@@ -7,7 +7,7 @@ Converts raw X11 desktop screenshots into a compact, LLM-friendly structured map
   data tables (play counts, likes, completion rates, dates) read like clean Markdown rows
   without sending heavy images to the main LLM!
 - Caches the latest `ScreenMapSnapshot` in memory so `click_element(id)` and
-  `fill_element(id, text)` actuate exact native boxes via 2D Gaussian `HumanMoveMouse`.
+  `fill_element(id, text)` actuate exact native boxes via 2D Gaussian human kinematics.
 """
 
 from __future__ import annotations

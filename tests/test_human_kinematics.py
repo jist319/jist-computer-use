@@ -6,6 +6,7 @@ import random
 
 from jist_computer_use.desktop_ops import should_use_burst_keystrokes
 from jist_computer_use.human_kinematics import (
+    HumanTrajectoryController,
     chord_timing_profile_s,
     hashtag_popup_wait_s,
     human_reading_wait_ms,
@@ -142,3 +143,31 @@ def test_glide_velocity_variance_micro_overshoot_and_reading_jitter() -> None:
     fast_bursts = [keystroke_inter_char_delay_s("e", "r", rng=rng) for _ in range(40)]
     slow_trans = [keystroke_inter_char_delay_s("1", ":", rng=rng) for _ in range(40)]
     assert (sum(slow_trans) / len(slow_trans)) > (sum(fast_bursts) / len(fast_bursts)) * 1.4
+
+
+def test_native_human_trajectory_controller_arc_endpoints_and_fitts_scaling() -> None:
+    ctrl = HumanTrajectoryController(num_points=45, jitter_amplitude=0.3, speed_factor=2.6, straight=False)
+    xy, dt = ctrl.generate_trajectory((100.0, 120.0), (1400.0, 920.0), seed=42)
+
+    assert xy.shape == (45, 2)
+    assert dt.shape == (45,)
+    assert tuple(xy[0]) == (100.0, 120.0)
+    assert tuple(xy[-1]) == (1400.0, 920.0)
+    assert dt[0] == 0.0
+    assert all(float(d) > 0.0 for d in dt[1:])
+
+    # Non-straight human wrist trajectory must deviate naturally from a robotic geometric chord
+    dx, dy = 1300.0, 800.0
+    dist = (dx * dx + dy * dy) ** 0.5
+    max_perp = max(
+        abs(((float(pt[0]) - 100.0) * (-dy) + (float(pt[1]) - 120.0) * dx) / dist)
+        for pt in xy[1:-1]
+    )
+    assert 8.0 <= max_perp <= 110.0
+
+    # Fitts's-Law duration scales monotonically from short moves to cross-screen glides
+    _, dt_short = ctrl.generate_trajectory((200.0, 200.0), (260.0, 220.0), seed=11)
+    _, dt_long = ctrl.generate_trajectory((100.0, 100.0), (1600.0, 1000.0), seed=11)
+    assert 0.08 <= (float(dt_short.sum()) / 2.6) <= 0.22
+    assert 0.30 <= (float(dt_long.sum()) / 2.6) <= 0.62
+    assert float(dt_long.sum()) > float(dt_short.sum()) * 2.4

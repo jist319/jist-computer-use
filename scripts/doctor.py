@@ -42,12 +42,12 @@ def main() -> int:
         ok = False
         print(f"[FAIL] X11 Display    : DISPLAY={x11.get('display')} -> {x11.get('error')}")
 
-    # Benchmark HumanMoveMouse PCA+GMM trajectory generation (pure math, no XTEST emission)
+    # Benchmark native biomechanical human trajectory generation (pure math, no XTEST emission)
     t0 = time.perf_counter()
     ctrl = get_controller(num_points=45)
-    xy, dt = ctrl._generate_trajectory((100.0, 100.0), (1400.0, 900.0), seed=42)
+    xy, dt = ctrl.generate_trajectory((100.0, 100.0), (1400.0, 900.0), seed=42)
     traj_ms = (time.perf_counter() - t0) * 1000
-    print(f"[OK] HumanMoveMouse   : {len(xy)} trajectory points generated in {traj_ms:.2f} ms")
+    print(f"[OK] Human Kinematics : {len(xy)} trajectory points generated in {traj_ms:.2f} ms")
 
     # Benchmark mss screenshot capture + Local ONNX Screen DOM (if X11 connected)
     if x11.get("connected"):

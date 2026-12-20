@@ -70,7 +70,7 @@ from .x11_driver import (
 T = TypeVar("T")
 
 SERVER_INSTRUCTIONS = (
-    f"High-speed Linux X11 desktop automation powered by Local ONNX Screen DOM + Gemini Decision 2 + HumanMoveMouse (v{__version__}). "
+    f"High-speed Linux X11 desktop automation powered by Local ONNX Screen DOM + Gemini Decision 2 + Native Human Kinematics (v{__version__}). "
     "SPEED BEST PRACTICES (CRITICAL — AVOID 35s/STEP LLM ROUND-TRIPS): "
     "1) ONE-CALL MULTI-STEP SEMANTIC PLAYBOOKS (`run_smart_flow`, ~0.6s/step, ZERO IMAGE UPLOAD IN L1): "
     "Instead of playing single-step `get_screen_map -> think -> click_element` ping-pong across 10 LLM turns, "
@@ -455,7 +455,7 @@ def move_mouse(
     coordinate_space: CoordinateSpace = "auto",
     screenshot_after: bool = False,
 ) -> list[ImageContent | TextContent]:
-    """Move cursor smoothly along a HumanMoveMouse trajectory to (x, y)."""
+    """Move cursor smoothly along a biomechanical human trajectory to (x, y)."""
 
     def _run(_seq: int) -> tuple[list[ImageContent | TextContent], dict[str, Any]]:
         tx, ty = resolve_xy(x, y, coordinate_space)
@@ -494,7 +494,7 @@ def click(
     coordinate_space: CoordinateSpace = "auto",
     screenshot_after: bool = False,
 ) -> list[ImageContent | TextContent]:
-    """Glide smoothly via HumanMoveMouse to (x, y) and click with realistic finger press timing."""
+    """Glide smoothly along a human kinematics trajectory to (x, y) and click with realistic finger press timing."""
 
     def _run(_seq: int) -> tuple[list[ImageContent | TextContent], dict[str, Any]]:
         tx, ty = resolve_xy(x, y, coordinate_space)
@@ -832,7 +832,7 @@ def click_element(
     allow_final_submit: bool = False,
 ) -> list[ImageContent | TextContent]:
     """
-    Click (and optionally hover/fill/upload/save) `[#element_id]` from `get_screen_map` via 2D Gaussian HumanMoveMouse!
+    Click (and optionally hover/fill/upload/save) `[#element_id]` from `get_screen_map` via 2D Gaussian human kinematics!
 
     - Zero pixel-guessing errors: lands inside `#element_id`'s exact native bounding box.
     - Use `offset_y` / `offset_x` when clicking an icon/thumbnail/switch adjacent to its text caption.
@@ -942,7 +942,7 @@ def run_smart_flow(
     allow_final_submit: bool = False,
 ) -> list[ImageContent | TextContent]:
     """
-    Execute an entire multi-step semantic UI workflow locally in ONE turn via TypeSafe JEV + HumanMoveMouse.
+    Execute an entire multi-step semantic UI workflow locally in ONE turn via Gemini Decision 2 + native human kinematics.
 
     Eliminates 20-45s per-step LLM screenshot thinking loops while preserving 100% zero-CDP physical X11 stealth!
     Consecutive `locate_and_fill` steps on the same form automatically share a SINGLE JEV screenshot call.

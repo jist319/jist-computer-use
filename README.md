@@ -19,7 +19,7 @@
 
 ---
 
-**JistComputerUse**（简称 **JCU**，MCP Server ID：`jist-computer-use`）是面向 **Debian / Linux X11** 桌面的高速隐形 **Model Context Protocol (MCP) Server**，专为 **Google Antigravity** 等多并发 AI Agent 工作流打造。它将 **`:99` 隔离后台桌面（含 60 FPS 画中画实时监控与一键接管）**、**本地 ONNX `RapidOCR` 结构化屏幕 DOM**、**Google `gemini-decision-2` L1/L2 毫秒级零输出 Token 视觉小脑** 与 **`HumanMoveMouse` 真人物理鼠标轨迹** 合为一炉——既能零打扰后台全速跑通多平台发布与数据采集，又彻底杜绝 CDP / WebDriver 注入痕迹。
+**JistComputerUse**（简称 **JCU**，MCP Server ID：`jist-computer-use`）是面向 **Debian / Linux X11** 桌面的高速隐形 **Model Context Protocol (MCP) Server**，专为 **Google Antigravity** 等多并发 AI Agent 工作流打造。它将 **`:99` 隔离后台桌面（含 60 FPS 画中画实时监控与一键接管）**、**本地 ONNX `RapidOCR` 结构化屏幕 DOM**、**Google `gemini-decision-2` L1/L2 毫秒级零输出 Token 视觉小脑** 与 **自研人体运动学物理键鼠轨迹引擎** 合为一炉——既能零打扰后台全速跑通多平台发布与数据采集，又彻底杜绝 CDP / WebDriver 注入痕迹。
 
 ## 核心架构特性
 
@@ -31,7 +31,7 @@
    - **本地屏幕结构化 DOM（`screen_dom.py`）**：CPU 本地 `RapidOCR` 约 `0.5s` 将 `2560x1600` 画面解析为按行对齐的 `[#1]..[#N]` 文本与数据表格（零图片 Token 开销）。
    - **L1 纯文本决策（~100ms，0 图片上传）+ L2 按需 `15x15` 二段式视觉网格精定位（~280ms）**：在单次 `run_smart_flow` 中连续串联 6–12 步语义动作（`locate_and_click`、`locate_and_fill`、`locate_and_hover`、`wait_until_text`、`scroll_to_text`），遇到无字开关/空白输入框自动升级 L2 网格定位，并在本地自动消解加载态与弹窗。
 3. **零 CDP / 零无障碍合成点击的真人运动学（`x11_driver.py` / `human_kinematics.py`）**：
-   - 基于 [`HumanMoveMouse`](https://github.com/Tomotsugu-dev/HumanMoveMouse) 真人统计模型（`PCA + GMM`）+ 二维截断高斯落点分布 + 对数正态微时序按键和弦，跨屏滑行仅需 `0.2s~0.4s`。
+   - 基于自研人体生物力学轨迹模型（Fitts 定律 + 非对称最小急动度手腕弧线 + 生理微震颤）+ 二维截断高斯落点分布 + 对数正态微时序按键和弦，跨屏滑行仅需 `0.2s~0.45s`。
    - 保留物理左上角 `(0, 0)` 紧急刹停保护，以及 `select_file_dialog` 防误触浏览器地址栏的 `is_file_picker_window` 双重校验。
 4. **双通道轮转日志与耗时瓶颈遥测（`logs/`）**：
    - `logs/server.log` 可读运行日志、`logs/actions.jsonl` 结构化动作与 Token 审计日志（区分本地执行 ms、L1/L2 决策 ms 与主模型思考等待间隔 ms），以及 `logs/error_shots/` 异常现场自动快照。
@@ -160,7 +160,7 @@ JCU_AUTO_OPEN_VIEWER=true
 | `add_hashtags` | 按平台规则批量输入创作者后台 `#话题`（自动适配视频号单空格、B站回车胶囊、快手 4 标签上限等） |
 | `run_batch` | 单轮顺序执行多步确定性键鼠连招，遇错即停并保存 `logs/error_shots/` 快照 |
 | `screenshot` | 截取当前活动 X11 桌面画面（`standard` `1280x800` / `high` `2560x1600`） |
-| `click` / `move_mouse` / `drag` / `scroll` | 基于 `HumanMoveMouse` 统计曲线与阻尼滚轮的底层物理指针操控（绝不用于滑块验证码） |
+| `click` / `move_mouse` / `drag` / `scroll` | 基于自研人体运动学曲线与阻尼惯性滚轮的底层物理指针操控（绝不用于滑块验证码） |
 | `type_text` / `press_key` | 防中文输入法干扰的 UTF-8 剪贴板输入与错峰修饰键和弦快捷键 |
 | `list_windows` / `activate_window` | 列出当前 X11 桌面所有窗口（含 Chrome Profile 映射）或按 `window_id` / `title` 激活焦点 |
 | `get_cursor_position` / `get_diagnostics` | 读取实时光标坐标及 X11、依赖二进制、API Key、会话耗时拆解遥测 |

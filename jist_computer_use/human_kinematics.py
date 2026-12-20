@@ -1,18 +1,22 @@
 """Human motor kinematics & physiological timing distributions for anti-risk-control realism.
 
-Implements four key behavioral layers:
-1. 2D truncated-Gaussian bounding-box landing (eliminates robotic exact-center pixel hits).
-2. Log-normal physiological micro-timing (aim settle, finger press dwell, visual saccade pauses,
+Implements five key behavioral layers:
+1. Fitts's-Law + asymmetric Minimum-Jerk wrist-arc trajectory synthesis with correlated hand tremor.
+2. 2D truncated-Gaussian bounding-box landing (eliminates robotic exact-center pixel hits).
+3. Log-normal physiological micro-timing (aim settle, finger press dwell, visual saccade pauses,
    and hashtag wait jitter).
-3. Staggered modifier-chord key timing specs (human lead-in hold, key dwell, trailing modifier release).
-4. Multi-stroke inertial & damped scroll-wheel cadence (fast mid-flick + frictional tail + finger lift).
+4. Staggered modifier-chord key timing specs (human lead-in hold, key dwell, trailing modifier release).
+5. Multi-stroke inertial & damped scroll-wheel cadence (fast mid-flick + frictional tail + finger lift).
 """
 
 from __future__ import annotations
 
 import math
 import random
+from dataclasses import dataclass
 from typing import Any
+
+import numpy as np
 
 _MODIFIER_ALIASES: dict[str, str] = {
     "ctrl": "Control_L",
@@ -399,3 +403,109 @@ def keystroke_inter_char_delay_s(
             return lognormal_delay_s(58.0, sigma=0.22, min_ms=34.0, max_ms=98.0, rng=r)
         return lognormal_delay_s(44.0, sigma=0.30, min_ms=22.0, max_ms=92.0, rng=r)
     return lognormal_delay_s(88.0, sigma=0.28, min_ms=48.0, max_ms=162.0, rng=r)
+
+
+@dataclass(frozen=True)
+class HumanTrajectoryController:
+    """Native biomechanical mouse trajectory synthesizer (Fitts's Law + Minimum-Jerk + OU tremor).
+
+    Generates `(xy, dt)` arrays of shape `(num_points, 2)` and `(num_points,)` with:
+    - Asymmetric minimum-jerk velocity profile (peak velocity before midpoint, smooth visual homing).
+    - Natural forearm/wrist-pivot lateral arc + subtle 2nd-harmonic inflection (when `not straight`).
+    - Correlated Ornstein-Uhlenbeck physiological micro-tremor tapered to zero at endpoints.
+    - Non-uniform Fitts's-Law inter-point `dt` cadence ready for `XTEST` monotonic pacing.
+    """
+
+    num_points: int = 50
+    jitter_amplitude: float = 0.3
+    speed_factor: float = 2.6
+    straight: bool = False
+
+    def generate_trajectory(
+        self,
+        start_xy: tuple[float, float],
+        end_xy: tuple[float, float],
+        seed: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        n = max(4, int(self.num_points))
+        sx, sy = float(start_xy[0]), float(start_xy[1])
+        ex, ey = float(end_xy[0]), float(end_xy[1])
+        dx = ex - sx
+        dy = ey - sy
+        dist = math.hypot(dx, dy)
+
+        if dist < 1e-6:
+            xy = np.tile(np.array([sx, sy], dtype=np.float64), (n, 1))
+            dt = np.zeros(n, dtype=np.float64)
+            return xy, dt
+
+        rng = np.random.default_rng(seed)
+        u = np.linspace(0.0, 1.0, n, dtype=np.float64)
+
+        # Asymmetric minimum-jerk S-curve: faster ballistic launch, longer visual homing tail
+        skew = 0.88 if self.straight else float(rng.uniform(0.76, 0.92))
+        w = np.power(u, skew)
+        s = (w**3) * (10.0 - 15.0 * w + 6.0 * (w**2))
+
+        ux = dx / dist
+        uy = dy / dist
+        nx = -uy
+        ny = ux
+
+        base_x = sx + dx * s
+        base_y = sy + dy * s
+
+        if not self.straight:
+            sign = -1.0 if float(rng.random()) < 0.5 else 1.0
+            arc_ratio = float(rng.uniform(0.018, 0.066))
+            arc_amp = sign * arc_ratio * min(dist, 950.0)
+            harmonic2 = float(rng.uniform(-0.24, 0.24))
+            lateral = arc_amp * (np.sin(np.pi * w) + harmonic2 * np.sin(2.0 * np.pi * w))
+        else:
+            lateral = np.zeros(n, dtype=np.float64)
+
+        jit = max(0.0, float(self.jitter_amplitude))
+        if jit > 0.0:
+            tremor_scale = jit * min(3.2, 0.45 + 0.0026 * dist)
+            envelope = np.power(np.sin(np.pi * w), 1.25)
+            ou_lat = np.zeros(n, dtype=np.float64)
+            ou_tan = np.zeros(n, dtype=np.float64)
+            noise_lat = rng.normal(0.0, 1.0, size=n)
+            noise_tan = rng.normal(0.0, 0.55, size=n)
+            alpha = 0.72
+            beta = math.sqrt(1.0 - alpha * alpha)
+            for idx in range(1, n - 1):
+                ou_lat[idx] = alpha * ou_lat[idx - 1] + beta * float(noise_lat[idx])
+                ou_tan[idx] = alpha * ou_tan[idx - 1] + beta * float(noise_tan[idx])
+            tremor_lat = ou_lat * tremor_scale * envelope
+            tremor_tan = ou_tan * tremor_scale * envelope
+        else:
+            tremor_lat = np.zeros(n, dtype=np.float64)
+            tremor_tan = np.zeros(n, dtype=np.float64)
+
+        total_lat = lateral + tremor_lat
+        px = base_x + nx * total_lat + ux * tremor_tan
+        py = base_y + ny * total_lat + uy * tremor_tan
+        px[0], py[0] = sx, sy
+        px[-1], py[-1] = ex, ey
+        xy = np.column_stack((px, py))
+
+        # Fitts's-Law unscaled baseline duration (divided by `sampled_speed` during XTEST playback)
+        base_unscaled_s = (
+            0.085 + 0.052 * math.log2(1.0 + dist / 22.0) + 0.0185 * math.sqrt(dist)
+        ) * float(np.exp(np.clip(rng.normal(0.0, 0.08), -0.22, 0.24)))
+
+        weights = (1.0 + 0.34 * np.power(u[1:], 1.6)) * rng.lognormal(
+            mean=0.0, sigma=0.10, size=n - 1
+        )
+        dt = np.zeros(n, dtype=np.float64)
+        dt[1:] = base_unscaled_s * (weights / float(np.sum(weights)))
+        return xy, dt
+
+    def _generate_trajectory(
+        self,
+        start_xy: tuple[float, float],
+        end_xy: tuple[float, float],
+        seed: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        return self.generate_trajectory(start_xy, end_xy, seed=seed)

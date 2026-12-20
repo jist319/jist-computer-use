@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "jist-computer-use"
 version = "2.9.0"
-description = "JistComputerUse (JCU) — Stealth human-trajectory Linux X11 Computer Use MCP server powered by HumanMoveMouse + Screen DOM + Gemini Decision 2"
+description = "JistComputerUse (JCU) — Stealth human-trajectory Linux X11 Computer Use MCP server powered by Native Human Kinematics + Screen DOM + Gemini Decision 2"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -40,9 +40,9 @@ classifiers = [
 dependencies = [
     "google-genai>=3.2.0",
     "httpx2>=2.18.0",
-    "humanmovemouse>=1.2.0",
     "mcp>=2.3.0",
     "mss>=10.0.0",
+    "numpy>=1.26.0",
     "onnxruntime>=1.18.0",
     "pillow>=10.0.0",
     "python-xlib>=0.33",

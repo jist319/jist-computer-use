@@ -25,11 +25,11 @@
 ### v2.2.0 — TypeSafe JEV (`jev-1.14.0`) Zero-CDP Vision Closed-Loop Engine
 - Integrated TypeSafe JEV (`POST https://api.typesafe.ai/v1/systemone`, `jev-1.14.0`) directly inside `jist_computer_use/jev_client.py` over pure X11 screenshots (zero Chrome extension, zero `chrome.debugger` CDP).
 - Implemented `noul + box` parallel multi-target localization, `[280..1568]` auto-resize/padding compliance, Pass-2 native `2560x1600` crop zoom refinement for small UI targets, automatic CAPTCHA/login-wall detection, and `SiteMemoryStore` (`logs/site_memory.json`).
-- Built `jist_computer_use/smart_flow.py` (`run_smart_flow` & `jev_inspect` MCP tools) enabling single-turn System-2 semantic dispatch + local System-1 JEV + `HumanMoveMouse` execution (including single-screenshot multi-field form batching and final-publish guardrails).
+- Built `jist_computer_use/smart_flow.py` (`run_smart_flow` & `jev_inspect` MCP tools) enabling single-turn System-2 semantic dispatch + local System-1 JEV + physical human-trajectory execution (including single-screenshot multi-field form batching and final-publish guardrails).
 - Added `scripts/test_jev_vision.py` live visual benchmark with bounding-box preview generation.
 
 ### v2.0.0 — High-Speed X11 XTEST & Batch Engine
-- Replaced per-step `PyAutoGUI` blocking calls with direct `python-xlib` (`XTEST`) monotonic clock pacing over `HumanMoveMouse` (`PCA + GMM`), reducing cross-screen human strokes to `0.20s~0.42s`.
+- Replaced per-step `PyAutoGUI` blocking calls with direct `python-xlib` (`XTEST`) monotonic clock pacing over biomechanical human trajectory curves, reducing cross-screen human strokes to `0.20s~0.42s`.
 - Added `run_batch` single-turn macro execution, `select_file_dialog` (`Ctrl+L` 1-second GTK file selection), `open_chrome_tabs` / `switch_chrome_tab`, `add_hashtags`, and `1280x800` smart coordinate scaling.
 
 ### v2.1.0 — Modular Engineering, Dual Logging & Safety Hardening

@@ -3,7 +3,7 @@ name: jist-computer-use
 description: >-
   High-speed, zero-CDP desktop and creator-platform automation via the
   jist-computer-use (JistComputerUse) MCP server (Local ONNX RapidOCR Screen DOM + Gemini Decision 2
-  L1 pure-text / L2 15x15 visual grid autopilot + HumanMoveMouse physical X11 trajectories). MUST read
+  L1 pure-text / L2 15x15 visual grid autopilot + native human-kinematics physical X11 trajectories). MUST read
   before calling any jist-computer-use MCP tool, pulling creator analytics/platform
   data (抖音, 小红书, 快手, B站, 视频号, X, YouTube), publishing videos/posts, or
   operating local Linux X11 GUI apps (Chrome, WPS, WeChat).
@@ -16,7 +16,7 @@ description: >-
 2. **Gemini Decision 2 (`gemini-decision-2`) L1 Pure-Text + L2 15x15 Visual Grid Engine (`run_smart_flow` / `jev_autopilot`, ~0.6s/step, 0 output tokens)**:
    - **L1 Pure-Text (~85% of steps, ZERO image upload, ~100ms)**: Matches `locate_and_click` / `locate_and_fill` against `RapidOCR` `[#ID]` text & coordinates in pure text, and locally auto-heals transient loading states or popup overlays!
    - **L2 On-Demand `15x15` Visual Grid (~15% fallback, ~280ms)**: Automatically escalates unlabeled icons (`×`, `+`), toggle switches, and blank input boxes (where OCR only sees an outside label) to a 2-pass `15x15` (`A1..O15`) visual grid with `~5–8 px` sub-cell precision.
-3. **`HumanMoveMouse` Physical X11 Actuation**: `PCA + GMM` human trajectories, 2D Gaussian box landing, staggered `XTEST` key chords, and inertial wheel scrolling — **100% zero browser CDP / WebDriver traces**.
+3. **Native Human Kinematics X11 Actuation**: Fitts + Minimum-Jerk wrist-arc trajectories, 2D Gaussian box landing, staggered `XTEST` key chords, and inertial wheel scrolling — **100% zero browser CDP / WebDriver traces**.
 
 ---
 
@@ -92,7 +92,7 @@ Call `list_windows` once (`7ms`) to inspect open Chrome windows and `chrome_prof
 Whenever you want direct control over an unfamiliar app or web page without screenshot latency:
 1. Call `get_screen_map()` -> returns row-aligned `[y≈ 152] [#16] 作品分析 @(178,154) | [#18] 导出数据 @(1210,154)`.
    - Horizontal pipe-delimited nav bars (`new | past | ask | show | jobs`) and standard app menu bars (`文件 / 编辑 / 查看 / 插入 / 格式 / 工具...`) are **automatically split into individual `[#ID]`s** — click their `[#ID]` directly without extra `extra_icon_targets` calls!
-2. Call `click_element(element_id=18)` (or `click_element(element_id=22, then_type_text="标题", hashtags=["AI"])`) -> lands inside `#18`'s exact bounding box via 2D Gaussian `HumanMoveMouse` and returns `updated_screen_map` in ~0.5s!
+2. Call `click_element(element_id=18)` (or `click_element(element_id=22, then_type_text="标题", hashtags=["AI"])`) -> lands inside `#18`'s exact bounding box via 2D Gaussian human kinematics and returns `updated_screen_map` in ~0.5s!
 3. **Thumbnail / Icon Cards with Captions Below** (e.g. Google Docs template cards where `"空白文档"` sits *below* the clickable `+` thumbnail card): pass `offset_y=-120` to `click_element(element_id=N, offset_y=-120)` (or use `locate_and_click` in `run_smart_flow`) so the click lands squarely on the card above the caption on the first try!
 
 ---

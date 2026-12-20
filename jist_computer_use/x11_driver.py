@@ -24,6 +24,7 @@ from Xlib.ext import xtest
 
 from .config import SETTINGS
 from .human_kinematics import (
+    HumanTrajectoryController,
     aim_settle_delay_s,
     button_dwell_delay_s,
     chord_timing_profile_s,
@@ -285,43 +286,16 @@ def check_failsafe() -> None:
         )
 
 
-def _import_humanmouse() -> Any:
-    """Import `humanmouse` safely (its transitive `mouseinfo` dependency connects to DISPLAY at import time)."""
-    try:
-        import humanmouse as hm
-
-        return hm
-    except Exception:
-        if SETTINGS.auto_start_virtual_display and is_virtual_display():
-            ensure_virtual_display_running()
-            time.sleep(0.2)
-            import humanmouse as hm
-
-            return hm
-        prev = os.environ.get("DISPLAY")
-        if prev != SETTINGS.host_display and SETTINGS.host_display:
-            try:
-                os.environ["DISPLAY"] = SETTINGS.host_display
-                import humanmouse as hm
-
-                return hm
-            finally:
-                if prev is not None:
-                    os.environ["DISPLAY"] = prev
-        raise
-
-
 def get_controller(
     num_points: int = 50,
     jitter_amplitude: float = SETTINGS.default_jitter,
     speed_factor: float = SETTINGS.default_speed_factor,
     straight: bool = False,
-) -> Any:
+) -> HumanTrajectoryController:
     key = (num_points, round(jitter_amplitude, 3), round(speed_factor, 3), straight)
     ctrl = _CONTROLLER_CACHE.get(key)
     if ctrl is None:
-        hm = _import_humanmouse()
-        ctrl = hm.create_controller(
+        ctrl = HumanTrajectoryController(
             num_points=num_points,
             jitter_amplitude=jitter_amplitude,
             speed_factor=speed_factor,
@@ -332,10 +306,10 @@ def get_controller(
 
 
 def prewarm_controller() -> None:
-    """Pre-warm default PCA+GMM model at startup so first move has zero load lag."""
+    """Pre-warm default human trajectory synthesizer at startup so first move has zero lag."""
     try:
         warm = get_controller()
-        warm._generate_trajectory((10.0, 10.0), (200.0, 200.0), seed=1)
+        warm.generate_trajectory((10.0, 10.0), (200.0, 200.0), seed=1)
     except Exception as exc:
         TELEMETRY.debug("Controller pre-warm skipped: %s", exc)
 
@@ -401,7 +375,7 @@ def _play_trajectory_segment(
         speed_factor=round(base_speed, 1),
         straight=straight,
     )
-    xy, dt = ctrl._generate_trajectory(
+    xy, dt = ctrl.generate_trajectory(
         (float(start_xy[0]), float(start_xy[1])),
         (float(end_xy[0]), float(end_xy[1])),
     )
@@ -436,7 +410,7 @@ def xlib_glide(
     *,
     allow_overshoot: bool = True,
 ) -> dict[str, Any]:
-    """Execute HumanMoveMouse trajectory via direct Xlib XTEST + velocity jitter & micro-overshoot."""
+    """Execute biomechanical human trajectory via direct Xlib XTEST + velocity jitter & micro-overshoot."""
     check_failsafe()
     dpy = get_display()
     sw, sh = screen_size()
