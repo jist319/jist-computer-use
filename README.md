@@ -17,6 +17,10 @@
   <img src="https://img.shields.io/badge/Vision-RapidOCR%20%2B%20Gemini%20Decision%202-0F9D58" alt="Vision: RapidOCR + Gemini Decision 2" />
 </p>
 
+<p align="center">
+  <strong>简体中文</strong> · <a href="README_EN.md">English</a>
+</p>
+
 ---
 
 **JistComputerUse**（简称 **JCU**，ID：`jist-computer-use`）是面向 **Linux、Windows 10/11 与 macOS 13+** 三大桌面操作系统的零 CDP 隐形拟人操控引擎，原生支持 **Google Antigravity、Claude Code、Claude Desktop、OpenAI Codex CLI、Cursor、Windsurf、Gemini CLI、VS Code Copilot、Cline / Roo Code、OpenClaw、Dify、Coze、n8n** 等几乎所有 AI Agent。它将 **三端独立后台桌面（含 120 FPS 实时画中画监控与一键接管）**、**本地 ONNX `RapidOCR` 结构化屏幕 DOM**、**Google `gemini-decision-2` L1/L2 毫秒级零输出 Token 视觉小脑** 与 **自研人体运动学物理键鼠轨迹引擎** 合为一炉——既能零打扰后台全速跑通多平台发布与数据采集，又彻底杜绝浏览器 CDP / WebDriver 注入痕迹。
@@ -85,7 +89,8 @@ JistComputerUse/
 ├── AGENTS.md                   # Antigravity 工作区级工程规范
 ├── LICENSE                     # MIT 开源许可证
 ├── ROADMAP.md                  # 版本演进路线图
-├── README.md                   # 项目说明文档
+├── README.md                   # 中文项目说明文档
+├── README_EN.md                # 英文项目说明文档（English Documentation）
 ├── pyproject.toml              # 包定义与双 CLI 入口（jist-computer-use / jcu）
 ├── requirements.txt            # 运行时依赖列表
 ├── .env.example                # JCU_* 环境变量配置模板（向下兼容 HCU_*）
