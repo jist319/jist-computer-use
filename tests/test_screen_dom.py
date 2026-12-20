@@ -10,10 +10,10 @@ from pathlib import Path
 import httpx2 as httpx
 from PIL import Image as PILImage, ImageDraw
 
-from human_computer_use import batch, screen_dom, smart_flow
-from human_computer_use.config import Settings
-from human_computer_use.jev_client import JevClient
-from human_computer_use.logger import TelemetryLogger
+from jist_computer_use import batch, screen_dom, smart_flow
+from jist_computer_use.config import Settings
+from jist_computer_use.jev_client import JevClient
+from jist_computer_use.logger import TelemetryLogger
 
 
 def _make_test_settings(tmp_path: Path) -> Settings:
@@ -220,7 +220,7 @@ def test_mcp_stdio_initialize_handshake_succeeds_with_background_prewarm() -> No
     assert len(lines) >= 1, f"Expected JSON-RPC initialize reply, stderr={proc.stderr}"
     resp = json.loads(lines[0])
     assert resp["id"] == 1
-    assert resp["result"]["serverInfo"]["name"] == "human-computer-use"
+    assert resp["result"]["serverInfo"]["name"] == "jist-computer-use"
 
 
 def test_jev_dom_choice_and_hybrid_autopilot_prefers_ocr_box(

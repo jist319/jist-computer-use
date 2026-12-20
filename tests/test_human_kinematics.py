@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import random
 
-from human_computer_use.desktop_ops import should_use_burst_keystrokes
-from human_computer_use.human_kinematics import (
+from jist_computer_use.desktop_ops import should_use_burst_keystrokes
+from jist_computer_use.human_kinematics import (
     chord_timing_profile_s,
     hashtag_popup_wait_s,
     human_reading_wait_ms,

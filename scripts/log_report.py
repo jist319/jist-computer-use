@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Analyze structured execution logs (`logs/actions.jsonl`) for human-computer-use.
+"""Analyze structured execution logs (`logs/actions.jsonl`) for JistComputerUse (`jist-computer-use`).
 
 Highlights:
 - Breaks down total elapsed time into Local Execution Time vs. LLM Vision/Thinking Wait Time.
@@ -18,8 +18,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from human_computer_use.config import SETTINGS
-from human_computer_use.logger import read_action_records, summarize_action_records
+from jist_computer_use.config import SETTINGS
+from jist_computer_use.logger import read_action_records, summarize_action_records
 
 
 def _fmt_sec(ms: int) -> str:
@@ -29,7 +29,7 @@ def _fmt_sec(ms: int) -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Analyze human-computer-use action logs")
+    parser = argparse.ArgumentParser(description="Analyze jist-computer-use action logs")
     parser.add_argument(
         "--file",
         type=Path,
@@ -45,7 +45,7 @@ def main() -> int:
     records = read_action_records(args.file, limit=args.limit)
     if not records:
         print(f"No action log records found at: {args.file}")
-        print("Tip: Trigger any human-computer-use MCP tool first to populate logs/actions.jsonl.")
+        print("Tip: Trigger any jist-computer-use MCP tool first to populate logs/actions.jsonl.")
         return 0
 
     summary = summarize_action_records(records, session_id=args.session)
@@ -54,7 +54,7 @@ def main() -> int:
         return 0
 
     sessions = sorted({str(r.get("session_id")) for r in records if r.get("session_id")})
-    print(f"=== human-computer-use Log Report ({args.file}) ===")
+    print(f"=== JistComputerUse (jist-computer-use) Log Report ({args.file}) ===")
     print(f"Loaded records   : {len(records)} (sessions: {len(sessions)}, latest: {sessions[-1] if sessions else '-'})")
     if args.session:
         print(f"Session filter   : {args.session}")

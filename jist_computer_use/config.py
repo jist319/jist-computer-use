@@ -1,4 +1,4 @@
-"""Centralized configuration for human-computer-use (including Gemini Decision 2 settings)."""
+"""Centralized configuration for JistComputerUse (`jist-computer-use`, including Gemini Decision 2 settings)."""
 
 from __future__ import annotations
 
@@ -37,15 +37,35 @@ def _load_dotenv_if_present(env_path: Path) -> None:
             os.environ[key] = val
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
+def _env_raw(names: str | tuple[str, ...]) -> str | None:
+    """Look up primary `JCU_*` env var with automatic fallback to legacy `HCU_*` alias."""
+    candidates = (names,) if isinstance(names, str) else names
+    for name in candidates:
+        val = os.environ.get(name)
+        if val is not None:
+            return val
+    if isinstance(names, str) and names.startswith("JCU_"):
+        legacy = "HCU_" + names[4:]
+        return os.environ.get(legacy)
+    return None
+
+
+def _env_str(names: str | tuple[str, ...], default: str = "") -> str:
+    raw = _env_raw(names)
+    if raw is None:
+        return default
+    return raw.strip()
+
+
+def _env_bool(names: str | tuple[str, ...], default: bool) -> bool:
+    raw = _env_raw(names)
     if raw is None:
         return default
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
-def _env_int(name: str, default: int, minimum: int = 1) -> int:
-    raw = os.environ.get(name)
+def _env_int(names: str | tuple[str, ...], default: int, minimum: int = 1) -> int:
+    raw = _env_raw(names)
     if raw is None:
         return default
     try:
@@ -54,8 +74,8 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
         return default
 
 
-def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
-    raw = os.environ.get(name)
+def _env_float(names: str | tuple[str, ...], default: float, minimum: float = 0.0) -> float:
+    raw = _env_raw(names)
     if raw is None:
         return default
     try:
@@ -66,7 +86,7 @@ def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
 
 def resolve_gemini_api_key(dotenv_path: Path | None = None) -> str:
     """Resolve GEMINI_API_KEY dynamically from env or .env (supports hot-reload after editing .env)."""
-    key_names = ("GEMINI_API_KEY", "HCU_GEMINI_API_KEY", "GOOGLE_API_KEY")
+    key_names = ("GEMINI_API_KEY", "JCU_GEMINI_API_KEY", "HCU_GEMINI_API_KEY", "GOOGLE_API_KEY")
     for env_key in key_names:
         val = os.environ.get(env_key, "").strip()
         if val:
@@ -157,15 +177,15 @@ class Settings:
 def load_settings(dotenv_path: Path | None = None) -> Settings:
     _load_dotenv_if_present(dotenv_path or (PROJECT_ROOT / ".env"))
 
-    raw_log_dir = os.environ.get("HCU_LOG_DIR", "").strip()
+    raw_log_dir = _env_str("JCU_LOG_DIR")
     log_dir = Path(raw_log_dir).expanduser().resolve() if raw_log_dir else (PROJECT_ROOT / "logs")
 
-    default_display = os.environ.get("HCU_DISPLAY", "").strip()
-    host_display = os.environ.get("HCU_HOST_DISPLAY", "").strip() or _INITIAL_HOST_DISPLAY
+    default_display = _env_str("JCU_DISPLAY")
+    host_display = _env_str("JCU_HOST_DISPLAY") or _INITIAL_HOST_DISPLAY
     if default_display:
         os.environ["DISPLAY"] = default_display
 
-    raw_chrome_dir = os.environ.get("HCU_CHROME_USER_DATA_DIR", "").strip()
+    raw_chrome_dir = _env_str("JCU_CHROME_USER_DATA_DIR")
     chrome_user_data_dir = (
         Path(raw_chrome_dir).expanduser().resolve()
         if raw_chrome_dir
@@ -174,71 +194,71 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
     default_gpu_flags = (
         "--ozone-platform=x11 --use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist"
     )
-    chrome_gpu_flags = os.environ.get("HCU_CHROME_GPU_FLAGS", default_gpu_flags).strip()
+    chrome_gpu_flags = _env_str("JCU_CHROME_GPU_FLAGS", default_gpu_flags)
 
-    raw_lock_dir = os.environ.get("HCU_LOCK_DIR", "").strip()
+    raw_lock_dir = _env_str("JCU_LOCK_DIR")
     lock_dir = Path(raw_lock_dir).expanduser().resolve() if raw_lock_dir else None
 
     raw_base_url = (
-        os.environ.get("HCU_GEMINI_BASE_URL")
+        _env_raw("JCU_GEMINI_BASE_URL")
         or os.environ.get("GEMINI_BASE_URL")
         or "https://generativelanguage.googleapis.com"
     )
-    grid_sz = min(15, max(4, _env_int("HCU_DECISION_GRID_SIZE", 15, minimum=4)))
+    grid_sz = min(15, max(4, _env_int("JCU_DECISION_GRID_SIZE", 15, minimum=4)))
 
     return Settings(
         project_root=PROJECT_ROOT,
         log_dir=log_dir,
-        log_level=os.environ.get("HCU_LOG_LEVEL", "INFO").strip().upper() or "INFO",
-        server_log_max_bytes=_env_int("HCU_SERVER_LOG_MAX_MB", 5) * 1024 * 1024,
-        action_log_max_bytes=_env_int("HCU_ACTION_LOG_MAX_MB", 10) * 1024 * 1024,
-        log_backup_count=_env_int("HCU_LOG_BACKUP_COUNT", 5),
-        redact_text=_env_bool("HCU_REDACT_TEXT", False),
-        save_error_screenshots=_env_bool("HCU_SAVE_ERROR_SCREENSHOTS", True),
-        max_error_screenshots=_env_int("HCU_MAX_ERROR_SCREENSHOTS", 30),
-        default_speed_factor=_env_float("HCU_DEFAULT_SPEED_FACTOR", 1.9, minimum=0.3),
-        default_jitter=_env_float("HCU_DEFAULT_JITTER", 0.3, minimum=0.0),
+        log_level=_env_str("JCU_LOG_LEVEL", "INFO").upper() or "INFO",
+        server_log_max_bytes=_env_int("JCU_SERVER_LOG_MAX_MB", 5) * 1024 * 1024,
+        action_log_max_bytes=_env_int("JCU_ACTION_LOG_MAX_MB", 10) * 1024 * 1024,
+        log_backup_count=_env_int("JCU_LOG_BACKUP_COUNT", 5),
+        redact_text=_env_bool("JCU_REDACT_TEXT", False),
+        save_error_screenshots=_env_bool("JCU_SAVE_ERROR_SCREENSHOTS", True),
+        max_error_screenshots=_env_int("JCU_MAX_ERROR_SCREENSHOTS", 30),
+        default_speed_factor=_env_float("JCU_DEFAULT_SPEED_FACTOR", 1.9, minimum=0.3),
+        default_jitter=_env_float("JCU_DEFAULT_JITTER", 0.3, minimum=0.0),
         gemini_base_url=raw_base_url.strip().rstrip("/"),
-        gemini_decision_model=os.environ.get(
-            "HCU_GEMINI_DECISION_MODEL",
-            os.environ.get("GEMINI_DECISION_MODEL", "gemini-decision-2"),
-        ).strip()
-        or "gemini-decision-2",
-        decision_l1_min_confidence=_env_float("HCU_DECISION_L1_MIN_CONFIDENCE", 0.72, minimum=0.1),
+        gemini_decision_model=(
+            _env_str("JCU_GEMINI_DECISION_MODEL")
+            or os.environ.get("GEMINI_DECISION_MODEL", "gemini-decision-2").strip()
+            or "gemini-decision-2"
+        ),
+        decision_l1_min_confidence=_env_float("JCU_DECISION_L1_MIN_CONFIDENCE", 0.72, minimum=0.1),
         decision_min_visible_prob=_env_float(
-            "HCU_DECISION_MIN_VISIBLE_PROB",
-            _env_float("HCU_JEV_MIN_VISIBLE_PROB", 0.55, minimum=0.05),
+            "JCU_DECISION_MIN_VISIBLE_PROB",
+            _env_float("JCU_JEV_MIN_VISIBLE_PROB", 0.55, minimum=0.05),
             minimum=0.05,
         ),
         decision_min_confidence=_env_float(
-            "HCU_DECISION_MIN_CONFIDENCE",
-            _env_float("HCU_JEV_MIN_BOX_CONFIDENCE", 0.58, minimum=0.05),
+            "JCU_DECISION_MIN_CONFIDENCE",
+            _env_float("JCU_JEV_MIN_BOX_CONFIDENCE", 0.58, minimum=0.05),
             minimum=0.05,
         ),
         decision_grid_size=grid_sz,
-        decision_refine_pass2=_env_bool("HCU_DECISION_REFINE_PASS2", True),
+        decision_refine_pass2=_env_bool("JCU_DECISION_REFINE_PASS2", True),
         decision_safety_halt_prob=_env_float(
-            "HCU_DECISION_SAFETY_HALT_PROB",
-            _env_float("HCU_JEV_SAFETY_HALT_PROB", 0.72, minimum=0.2),
+            "JCU_DECISION_SAFETY_HALT_PROB",
+            _env_float("JCU_JEV_SAFETY_HALT_PROB", 0.72, minimum=0.2),
             minimum=0.2,
         ),
         decision_timeout_sec=_env_float(
-            "HCU_DECISION_TIMEOUT_SEC",
-            _env_float("HCU_JEV_TIMEOUT_SEC", 15.0, minimum=2.0),
+            "JCU_DECISION_TIMEOUT_SEC",
+            _env_float("JCU_JEV_TIMEOUT_SEC", 15.0, minimum=2.0),
             minimum=2.0,
         ),
-        smart_step_auto_heal_retries=_env_int("HCU_SMART_STEP_AUTO_HEAL_RETRIES", 2, minimum=0),
+        smart_step_auto_heal_retries=_env_int("JCU_SMART_STEP_AUTO_HEAL_RETRIES", 2, minimum=0),
         default_display=default_display,
         host_display=host_display,
-        auto_start_virtual_display=_env_bool("HCU_AUTO_START_VIRTUAL_DISPLAY", True),
-        auto_open_viewer=_env_bool("HCU_AUTO_OPEN_VIEWER", True),
+        auto_start_virtual_display=_env_bool("JCU_AUTO_START_VIRTUAL_DISPLAY", True),
+        auto_open_viewer=_env_bool("JCU_AUTO_OPEN_VIEWER", True),
         virtual_chrome_user_data_dir=chrome_user_data_dir,
         virtual_chrome_gpu_flags=chrome_gpu_flags,
-        display_lock_timeout_sec=_env_float("HCU_DISPLAY_LOCK_TIMEOUT_SEC", 120.0, minimum=1.0),
-        window_claim_ttl_sec=_env_float("HCU_CLAIM_TTL_SEC", 180.0, minimum=0.0),
-        single_window_per_profile=_env_bool("HCU_SINGLE_WINDOW_PER_PROFILE", True),
-        stale_window_rotate_sec=_env_float("HCU_STALE_WINDOW_ROTATE_SEC", 600.0, minimum=0.0),
-        chrome_idle_hibernate_sec=_env_float("HCU_CHROME_IDLE_HIBERNATE_SEC", 1500.0, minimum=0.0),
+        display_lock_timeout_sec=_env_float("JCU_DISPLAY_LOCK_TIMEOUT_SEC", 120.0, minimum=1.0),
+        window_claim_ttl_sec=_env_float("JCU_CLAIM_TTL_SEC", 180.0, minimum=0.0),
+        single_window_per_profile=_env_bool("JCU_SINGLE_WINDOW_PER_PROFILE", True),
+        stale_window_rotate_sec=_env_float("JCU_STALE_WINDOW_ROTATE_SEC", 600.0, minimum=0.0),
+        chrome_idle_hibernate_sec=_env_float("JCU_CHROME_IDLE_HIBERNATE_SEC", 1500.0, minimum=0.0),
         lock_dir=lock_dir,
     )
 

@@ -5,8 +5,8 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from human_computer_use.config import Settings, load_settings
-from human_computer_use.logger import (
+from jist_computer_use.config import Settings, load_settings
+from jist_computer_use.logger import (
     TelemetryLogger,
     read_action_records,
     sanitize_value,
@@ -31,14 +31,26 @@ def _make_settings(tmp_path: Path, redact_text: bool = False, max_shots: int = 3
 
 
 def test_dotenv_loading(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("JCU_LOG_LEVEL", raising=False)
+    monkeypatch.delenv("JCU_REDACT_TEXT", raising=False)
     monkeypatch.delenv("HCU_LOG_LEVEL", raising=False)
     monkeypatch.delenv("HCU_REDACT_TEXT", raising=False)
     dotenv = tmp_path / ".env"
-    dotenv.write_text("HCU_LOG_LEVEL=DEBUG\nHCU_REDACT_TEXT=true\n", encoding="utf-8")
+    dotenv.write_text("JCU_LOG_LEVEL=DEBUG\nJCU_REDACT_TEXT=true\n", encoding="utf-8")
 
     cfg = load_settings(dotenv_path=dotenv)
     assert cfg.log_level == "DEBUG"
     assert cfg.redact_text is True
+
+
+def test_legacy_hcu_env_fallback(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("JCU_LOG_LEVEL", raising=False)
+    monkeypatch.setenv("HCU_LOG_LEVEL", "WARNING")
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("", encoding="utf-8")
+
+    cfg = load_settings(dotenv_path=dotenv)
+    assert cfg.log_level == "WARNING"
 
 
 def test_sanitize_text_truncation_and_redaction() -> None:

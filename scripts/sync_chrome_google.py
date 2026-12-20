@@ -104,7 +104,7 @@ def sync_google_cookies(
 
     dst_db = _find_cookie_db(agent_prof) or (agent_prof / "Cookies")
 
-    with tempfile.TemporaryDirectory(prefix="hcu_gsync_") as td_str:
+    with tempfile.TemporaryDirectory(prefix="jcu_gsync_") as td_str:
         td = Path(td_str)
         snap_src = _snapshot_sqlite_with_wal(src_db, td)
 

@@ -1,4 +1,4 @@
-# HumanComputerUse Roadmap
+# JistComputerUse Roadmap
 
 ## Completed Milestones
 
@@ -7,7 +7,7 @@
 - Added `offset_x` / `offset_y` to `click_element` (and `run_smart_flow` / `run_batch`) for one-shot clicking of thumbnail/icon cards positioned adjacent to their text captions, plus non-blocking background ONNX `RapidOCR` pre-warming on MCP server startup.
 
 ### v2.5.0 — Local ONNX Screen DOM (`RapidOCR`) + Hybrid JEV `choice + box` Universal Acceleration
-- Built `human_computer_use/screen_dom.py` (`get_screen_map` & `click_element` MCP tools, plus `extract_screen_map` / `click_element` / `fill_element` inside `run_smart_flow` & `run_batch`), converting live `2560x1600` X11 screens into row-aligned `[#1]..[#N]` structured text & data tables in ~0.5s locally via ONNX `RapidOCR` (stdout-guarded for MCP `stdio` safety).
+- Built `jist_computer_use/screen_dom.py` (`get_screen_map` & `click_element` MCP tools, plus `extract_screen_map` / `click_element` / `fill_element` inside `run_smart_flow` & `run_batch`), converting live `2560x1600` X11 screens into row-aligned `[#1]..[#N]` structured text & data tables in ~0.5s locally via ONNX `RapidOCR` (stdout-guarded for MCP `stdio` safety).
 - Eliminated `30–90s` main-LLM screenshot reasoning turns when reading creator analytics tables or navigating desktop/web UIs (`screenshot_after=False` default on `click_element` and `jev_autopilot`, returning `screen_map_rows` in pure text).
 - Fused `RapidOCR` `[#ID]` candidates directly into `JevClient.decide_autonomous_step` (`dom_pick` `choice`) and `select_element_from_dom` so labeled UI clicks use pixel-exact OCR bounding boxes while unlabeled icons seamlessly fall back to JEV vision `box` + Pass-2 zoom refinement.
 
@@ -23,9 +23,9 @@
 - **Multi-Stroke Inertial Wheel Scrolling**: Added finger-flick acceleration, frictional tail damping, and multi-stroke finger-lift pauses for long scrolls.
 
 ### v2.2.0 — TypeSafe JEV (`jev-1.14.0`) Zero-CDP Vision Closed-Loop Engine
-- Integrated TypeSafe JEV (`POST https://api.typesafe.ai/v1/systemone`, `jev-1.14.0`) directly inside `human_computer_use/jev_client.py` over pure X11 screenshots (zero Chrome extension, zero `chrome.debugger` CDP).
+- Integrated TypeSafe JEV (`POST https://api.typesafe.ai/v1/systemone`, `jev-1.14.0`) directly inside `jist_computer_use/jev_client.py` over pure X11 screenshots (zero Chrome extension, zero `chrome.debugger` CDP).
 - Implemented `noul + box` parallel multi-target localization, `[280..1568]` auto-resize/padding compliance, Pass-2 native `2560x1600` crop zoom refinement for small UI targets, automatic CAPTCHA/login-wall detection, and `SiteMemoryStore` (`logs/site_memory.json`).
-- Built `human_computer_use/smart_flow.py` (`run_smart_flow` & `jev_inspect` MCP tools) enabling single-turn System-2 semantic dispatch + local System-1 JEV + `HumanMoveMouse` execution (including single-screenshot multi-field form batching and final-publish guardrails).
+- Built `jist_computer_use/smart_flow.py` (`run_smart_flow` & `jev_inspect` MCP tools) enabling single-turn System-2 semantic dispatch + local System-1 JEV + `HumanMoveMouse` execution (including single-screenshot multi-field form batching and final-publish guardrails).
 - Added `scripts/test_jev_vision.py` live visual benchmark with bounding-box preview generation.
 
 ### v2.0.0 — High-Speed X11 XTEST & Batch Engine
@@ -33,7 +33,7 @@
 - Added `run_batch` single-turn macro execution, `select_file_dialog` (`Ctrl+L` 1-second GTK file selection), `open_chrome_tabs` / `switch_chrome_tab`, `add_hashtags`, and `1280x800` smart coordinate scaling.
 
 ### v2.1.0 — Modular Engineering, Dual Logging & Safety Hardening
-- Refactored monolithic `server.py` into modular `human_computer_use/` package (`config`, `logger`, `x11_driver`, `desktop_ops`, `batch`, `mcp_server`).
+- Refactored monolithic `server.py` into modular `jist_computer_use/` package (`config`, `logger`, `x11_driver`, `desktop_ops`, `batch`, `mcp_server`).
 - Added dual rotating logging (`logs/server.log` + structured `logs/actions.jsonl`) tracking `idle_gap_ms` (LLM vision/thinking gap vs. local X11 execution ms) and automatic failure snapshots (`logs/error_shots/`).
 - Hardened `select_file_dialog` against sending `Ctrl+L` when no dialog opened (preventing Chrome URL-bar overwrite) and added X11 Display auto-reconnect + `"drag"` support in `run_batch`.
 - Added `get_diagnostics` MCP tool, `scripts/doctor.py`, `scripts/log_report.py`, `AGENTS.md`, and `tests/` unit test suite.
@@ -46,7 +46,7 @@
 
 Two candidate acceleration tracks (can be implemented independently or combined):
 
-1. **Track B (Zero-CDP Deterministic Platform Workflows in `human_computer_use`)**:
+1. **Track B (Zero-CDP Deterministic Platform Workflows in `jist_computer_use`)**:
    - Record successful coordinate & action traces from `logs/actions.jsonl` on fixed `2560x1600` maximized Chrome for each creator studio (Douyin, Xiaohongshu, Bilibili, WeChat Channels, Kuaishou).
    - Add configurable platform workflow presets (`workflows/*.json`) executed locally in one MCP call (`prepare_platform_uploads`): parallel tab open -> 1s video attach -> title/body/`#hashtags` fill -> single final verification screenshot, leaving the final "Publish" click to the user.
 2. **Track A (Fast Element-Level System-One Decision Loop via TypeSafe JEV)**:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Entrypoint for the human-computer-use MCP server (stdio transport).
+"""Entrypoint for the JistComputerUse (`jist-computer-use`) MCP server (stdio transport).
 
 Usage:
   .venv/bin/python server.py            # Start MCP server over stdio (used by Antigravity)
@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import sys
 
-from human_computer_use.mcp_server import collect_environment_diagnostics, run_stdio_server
+from jist_computer_use.mcp_server import collect_environment_diagnostics, run_stdio_server
 
 
 def main() -> None:

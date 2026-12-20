@@ -32,7 +32,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("Pango", "1.0")
 gi.require_version("PangoCairo", "1.0")
-from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, PangoCairo  # noqa: E402
 
 
 class _XShmSegmentInfo(ctypes.Structure):
@@ -430,7 +430,7 @@ class X11ShmAndXTestEngine:
 def _is_agent_lock_held(agent_display: str) -> bool:
     safe_key = "".join(c if (c.isalnum() or c in "_.-") else "_" for c in agent_display.strip())
     xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-    base = Path(xdg) / "hcu" if (xdg and os.path.isdir(xdg)) else Path(f"/tmp/hcu_uid{os.getuid()}")
+    base = Path(xdg) / "jcu" if (xdg and os.path.isdir(xdg)) else Path(f"/tmp/jcu_uid{os.getuid()}")
     lock_file = base / f"display_{safe_key}.lock"
     if not lock_file.is_file():
         return False
@@ -496,7 +496,7 @@ _DIRECT_PASSTHROUGH_KEYVALS = {
 
 
 _MONITOR_CSS = b"""
-headerbar.hcu-hbar {
+headerbar.jcu-hbar {
     background-image: linear-gradient(to bottom, #1a1f2b, #131720);
     background-color: #151923;
     border-bottom: 1px solid rgba(255, 255, 255, 0.09);
@@ -505,59 +505,59 @@ headerbar.hcu-hbar {
     padding: 0 8px;
 }
 
-headerbar.hcu-hbar label {
+headerbar.jcu-hbar label {
     color: #e6edf7;
 }
 
-.hcu-title {
+.jcu-title {
     color: #f0f5fc;
     font-weight: 700;
     font-size: 12.5px;
     letter-spacing: 0.2px;
 }
 
-.hcu-badge {
+.jcu-badge {
     background-color: rgba(255, 255, 255, 0.06);
     border: 1px solid rgba(255, 255, 255, 0.10);
     border-radius: 999px;
     padding: 2px 10px 2px 8px;
 }
 
-.hcu-badge-busy {
+.jcu-badge-busy {
     background-color: rgba(16, 185, 129, 0.15);
     border-color: rgba(52, 211, 153, 0.36);
 }
 
-.hcu-badge-takeover {
+.jcu-badge-takeover {
     background-color: rgba(16, 185, 129, 0.22);
     border-color: rgba(52, 211, 153, 0.50);
 }
 
-.hcu-badge-text {
+.jcu-badge-text {
     color: #9fb0c7;
     font-size: 11.5px;
     font-weight: 500;
 }
 
-.hcu-badge-busy .hcu-badge-text,
-.hcu-badge-takeover .hcu-badge-text {
+.jcu-badge-busy .jcu-badge-text,
+.jcu-badge-takeover .jcu-badge-text {
     color: #6ee7b7;
     font-weight: 600;
 }
 
-.hcu-dot {
+.jcu-dot {
     min-width: 7px;
     min-height: 7px;
     border-radius: 999px;
     background-color: #60a5fa;
 }
 
-.hcu-badge-busy .hcu-dot,
-.hcu-badge-takeover .hcu-dot {
+.jcu-badge-busy .jcu-dot,
+.jcu-badge-takeover .jcu-dot {
     background-color: #34d399;
 }
 
-button.hcu-pill {
+button.jcu-pill {
     background-image: none;
     background-color: rgba(255, 255, 255, 0.06);
     border: 1px solid rgba(255, 255, 255, 0.12);
@@ -572,58 +572,58 @@ button.hcu-pill {
     transition: all 140ms ease;
 }
 
-button.hcu-pill label,
-button.hcu-pill image {
+button.jcu-pill label,
+button.jcu-pill image {
     color: inherit;
 }
 
-button.hcu-pill:hover {
+button.jcu-pill:hover {
     background-color: rgba(255, 255, 255, 0.13);
     border-color: rgba(255, 255, 255, 0.24);
     color: #ffffff;
 }
 
-button.hcu-pill:active {
+button.jcu-pill:active {
     background-color: rgba(255, 255, 255, 0.18);
 }
 
-button.hcu-pin:checked {
+button.jcu-pin:checked {
     background-image: none;
     background-color: rgba(59, 130, 246, 0.22);
     border-color: rgba(96, 165, 250, 0.52);
     color: #93c5fd;
 }
 
-button.hcu-pin:checked:hover {
+button.jcu-pin:checked:hover {
     background-color: rgba(59, 130, 246, 0.30);
     color: #bfdbfe;
 }
 
-button.hcu-takeover {
+button.jcu-takeover {
     background-image: linear-gradient(to bottom, #2f72f0, #2159c9);
     border: 1px solid rgba(128, 179, 255, 0.40);
     color: #ffffff;
     padding: 0 13px;
 }
 
-button.hcu-takeover:hover {
+button.jcu-takeover:hover {
     background-image: linear-gradient(to bottom, #3e7ff7, #2a65db);
     border-color: rgba(160, 200, 255, 0.62);
     color: #ffffff;
 }
 
-button.hcu-takeover:checked {
+button.jcu-takeover:checked {
     background-image: linear-gradient(to bottom, #159e68, #0f7e52);
     border-color: rgba(110, 231, 183, 0.55);
     color: #ffffff;
 }
 
-button.hcu-takeover:checked:hover {
+button.jcu-takeover:checked:hover {
     background-image: linear-gradient(to bottom, #19b377, #128f5d);
     color: #ffffff;
 }
 
-headerbar.hcu-hbar button.titlebutton {
+headerbar.jcu-hbar button.titlebutton {
     background-image: none;
     background-color: transparent;
     border: 1px solid transparent;
@@ -636,12 +636,12 @@ headerbar.hcu-hbar button.titlebutton {
     margin: 0 1px;
 }
 
-headerbar.hcu-hbar button.titlebutton:hover {
+headerbar.jcu-hbar button.titlebutton:hover {
     background-color: rgba(255, 255, 255, 0.12);
     color: #ffffff;
 }
 
-headerbar.hcu-hbar button.titlebutton.close:hover {
+headerbar.jcu-hbar button.titlebutton.close:hover {
     background-color: #e04848;
     color: #ffffff;
 }
@@ -677,7 +677,7 @@ def _touch_takeover_activity(display_name: str, now_ts: float) -> None:
     """Refresh `:99` activity file during human PiP takeover so idle Chrome hibernation never interrupts the user."""
     safe_key = "".join(c if (c.isalnum() or c in "_.-") else "_" for c in (display_name or ":99").strip())
     xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-    base = Path(xdg) / "hcu" if (xdg and os.path.isdir(xdg)) else Path(f"/tmp/hcu_uid{os.getuid()}")
+    base = Path(xdg) / "jcu" if (xdg and os.path.isdir(xdg)) else Path(f"/tmp/jcu_uid{os.getuid()}")
     act_path = base / f"activity_{safe_key or '_default'}.json"
     try:
         base.mkdir(parents=True, exist_ok=True)
@@ -737,35 +737,54 @@ class AgentPiPMonitor(Gtk.Window):
         self._scroll_acc_y: float = 0.0
         self._scroll_acc_x: float = 0.0
 
+        self.set_title(f"JistComputerUse ({agent_display})")
+        try:
+            self.set_wmclass("jist-computer-use", "JistComputerUse")
+        except Exception:
+            pass
+        icon_file = Path(__file__).resolve().parent.parent / "assets" / "icon.png"
+        if icon_file.is_file():
+            try:
+                self.set_icon_from_file(str(icon_file))
+            except Exception:
+                pass
         self.set_focus_on_map(initial_takeover)
         self.set_default_size(width, height)
         self.set_keep_above(self._keep_above)
         _install_monitor_css()
 
         hbar = Gtk.HeaderBar()
-        hbar.get_style_context().add_class("hcu-hbar")
+        hbar.get_style_context().add_class("jcu-hbar")
         hbar.set_show_close_button(True)
         hbar.set_decoration_layout(":minimize,maximize,close")
         hbar.set_custom_title(Gtk.Box())  # Keep center clear for effortless window dragging
         self._hbar = hbar
         self.set_titlebar(hbar)
 
-        # Left: Title + glowing status badge (never collides with right action pills)
+        # Left: Brand Icon + Title + glowing status badge (never collides with right action pills)
         title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         title_row.set_valign(Gtk.Align.CENTER)
         title_row.set_margin_start(4)
-        title_lbl = Gtk.Label(label=f"Agent 后台 ({agent_display})")
-        title_lbl.get_style_context().add_class("hcu-title")
+        if icon_file.is_file():
+            try:
+                pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(icon_file), 20, 20, True)
+                brand_img = Gtk.Image.new_from_pixbuf(pix)
+                brand_img.set_valign(Gtk.Align.CENTER)
+                title_row.pack_start(brand_img, False, False, 0)
+            except Exception:
+                pass
+        title_lbl = Gtk.Label(label=f"JCU · 后台 ({agent_display})")
+        title_lbl.get_style_context().add_class("jcu-title")
 
         self._badge_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self._badge_box.set_valign(Gtk.Align.CENTER)
-        self._badge_box.get_style_context().add_class("hcu-badge")
+        self._badge_box.get_style_context().add_class("jcu-badge")
         self._dot_area = Gtk.DrawingArea()
         self._dot_area.set_size_request(10, 10)
         self._dot_area.set_valign(Gtk.Align.CENTER)
         self._dot_area.connect("draw", self._on_draw_status_dot)
         self._status_lbl = Gtk.Label(label="待命 · 只读")
-        self._status_lbl.get_style_context().add_class("hcu-badge-text")
+        self._status_lbl.get_style_context().add_class("jcu-badge-text")
         self._badge_box.pack_start(self._dot_area, False, False, 0)
         self._badge_box.pack_start(self._status_lbl, False, False, 0)
 
@@ -780,8 +799,8 @@ class AgentPiPMonitor(Gtk.Window):
             "input-mouse-symbolic", "接管操作"
         )
         self._takeover_btn.add(tk_box)
-        self._takeover_btn.get_style_context().add_class("hcu-pill")
-        self._takeover_btn.get_style_context().add_class("hcu-takeover")
+        self._takeover_btn.get_style_context().add_class("jcu-pill")
+        self._takeover_btn.get_style_context().add_class("jcu-takeover")
         self._takeover_btn.set_margin_end(6)
         self._takeover_btn.set_tooltip_text("直接在此窗口内用鼠标、键盘和中文输入法实时操作后台桌面")
         self._takeover_btn.connect("toggled", self._on_toggle_takeover)
@@ -790,7 +809,7 @@ class AgentPiPMonitor(Gtk.Window):
         fs_btn = Gtk.Button()
         fs_box, _, _ = _make_pill_content("view-fullscreen-symbolic", "1:1 全屏")
         fs_btn.add(fs_box)
-        fs_btn.get_style_context().add_class("hcu-pill")
+        fs_btn.get_style_context().add_class("jcu-pill")
         fs_btn.set_tooltip_text("进入 2560x1600 原生 1:1 全屏（鼠标移到屏幕顶部中间、双击 Esc 或按 F11 均可退出）")
         fs_btn.connect("clicked", self._on_toggle_fullscreen)
         hbar.pack_end(fs_btn)
@@ -798,8 +817,8 @@ class AgentPiPMonitor(Gtk.Window):
         pin_btn = Gtk.ToggleButton()
         pin_box, _, _ = _make_pill_content("view-pin-symbolic", "置顶")
         pin_btn.add(pin_box)
-        pin_btn.get_style_context().add_class("hcu-pill")
-        pin_btn.get_style_context().add_class("hcu-pin")
+        pin_btn.get_style_context().add_class("jcu-pill")
+        pin_btn.get_style_context().add_class("jcu-pin")
         pin_btn.set_active(self._keep_above)
         pin_btn.set_tooltip_text("保持小窗悬浮在最前")
         pin_btn.connect("toggled", self._on_toggle_pin)
@@ -808,7 +827,7 @@ class AgentPiPMonitor(Gtk.Window):
         win_btn = Gtk.Button()
         win_box, _, _ = _make_pill_content("focus-windows-symbolic", "窗口")
         win_btn.add(win_box)
-        win_btn.get_style_context().add_class("hcu-pill")
+        win_btn.get_style_context().add_class("jcu-pill")
         win_btn.set_tooltip_text("切换后台打开的软件与 Chrome 窗口（接管时也可按 Ctrl + ` 快速轮换）")
         win_btn.connect("clicked", self._on_open_window_menu)
         hbar.pack_end(win_btn)
@@ -916,7 +935,7 @@ class AgentPiPMonitor(Gtk.Window):
             c if (c.isalnum() or c in "_.-") else "_" for c in self.agent_display_name.strip()
         )
         xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-        base = Path(xdg) / "hcu" if (xdg and os.path.isdir(xdg)) else Path(f"/tmp/hcu_uid{os.getuid()}")
+        base = Path(xdg) / "jcu" if (xdg and os.path.isdir(xdg)) else Path(f"/tmp/jcu_uid{os.getuid()}")
         prof_map: dict[int, str] = {}
         prof_file = base / f"profile_windows_{safe_key}.json"
         if prof_file.is_file():
@@ -1366,12 +1385,12 @@ class AgentPiPMonitor(Gtk.Window):
             self._last_subtitle_text = sub
             self._status_mode = mode
             self._status_lbl.set_text(sub)
-            badge_ctx.remove_class("hcu-badge-busy")
-            badge_ctx.remove_class("hcu-badge-takeover")
+            badge_ctx.remove_class("jcu-badge-busy")
+            badge_ctx.remove_class("jcu-badge-takeover")
             if mode == "busy":
-                badge_ctx.add_class("hcu-badge-busy")
+                badge_ctx.add_class("jcu-badge-busy")
             elif mode == "takeover":
-                badge_ctx.add_class("hcu-badge-takeover")
+                badge_ctx.add_class("jcu-badge-takeover")
             self._dot_area.queue_draw()
 
     def _capture_tick(self) -> bool:
@@ -1622,8 +1641,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="60FPS Zero-Copy XShm PiP monitor & in-place takeover for Agent X11 desktop"
     )
-    parser.add_argument("--agent-display", default=os.environ.get("HCU_DISPLAY", ":99"))
-    parser.add_argument("--host-display", default=os.environ.get("HCU_HOST_DISPLAY", ":1"))
+    parser.add_argument(
+        "--agent-display",
+        default=os.environ.get("JCU_DISPLAY", os.environ.get("HCU_DISPLAY", ":99")),
+    )
+    parser.add_argument(
+        "--host-display",
+        default=os.environ.get("JCU_HOST_DISPLAY", os.environ.get("HCU_HOST_DISPLAY", ":1")),
+    )
     parser.add_argument("--width", type=int, default=800)
     parser.add_argument("--height", type=int, default=500)
     parser.add_argument("--no-keep-above", action="store_true")
@@ -1636,7 +1661,7 @@ def main() -> int:
 
     safe_key = "".join(c if (c.isalnum() or c in "_.-") else "_" for c in args.agent_display.strip())
     xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-    lock_base = Path(xdg) / "hcu" if (xdg and os.path.isdir(xdg)) else Path(f"/tmp/hcu_uid{os.getuid()}")
+    lock_base = Path(xdg) / "jcu" if (xdg and os.path.isdir(xdg)) else Path(f"/tmp/jcu_uid{os.getuid()}")
     lock_base.mkdir(parents=True, exist_ok=True)
     pid_lock_path = lock_base / f"monitor_{safe_key}.lock"
     lock_fd = os.open(str(pid_lock_path), os.O_CREAT | os.O_RDWR, 0o600)

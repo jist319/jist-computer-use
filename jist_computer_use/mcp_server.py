@@ -91,7 +91,7 @@ SERVER_INSTRUCTIONS = (
     "and ALWAYS use `select_file_dialog` (`Ctrl+L` path paste) instead of browsing GTK folders visually. "
     "5) COORDINATE SCALING & SAFETY: `screenshot` defaults to 1280x800 (`detail='standard'`) with auto-scaling; "
     "`get_screen_map` and `jev_inspect` return native desktop pixels (`coordinate_space='desktop'`). "
-    "6) ISOLATED BACKGROUND DESKTOP (`:99`) vs MAIN DESKTOP (`:1`): When `HCU_DISPLAY=:99` is active, all pointer, "
+    "6) ISOLATED BACKGROUND DESKTOP (`:99`) vs MAIN DESKTOP (`:1`): When `JCU_DISPLAY=:99` is active, all pointer, "
     "focus, clipboard, and Chrome operations run on the isolated background TigerVNC desktop without touching the "
     "user's physical mouse; call `switch_display('host')` ONLY when the user explicitly asks to operate an already-open "
     "window on their main desktop (`:1`), and `switch_display('virtual')` to return to `:99`. "
@@ -100,9 +100,9 @@ SERVER_INSTRUCTIONS = (
 )
 
 mcp = MCPServer(
-    name="human-computer-use",
+    name="jist-computer-use",
     version=__version__,
-    description="High-speed human-trajectory Linux X11 Computer Use MCP server with Gemini Decision 2",
+    description="JistComputerUse (JCU) — Stealth human-trajectory Linux X11 Computer Use MCP server with Gemini Decision 2",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -1140,7 +1140,7 @@ def run_stdio_server() -> None:
     touch_display_activity(SETTINGS.default_display or get_active_display())
     watchdog = threading.Thread(
         target=_idle_chrome_watchdog_loop,
-        name="hcu-idle-chrome-watchdog",
+        name="jcu-idle-chrome-watchdog",
         daemon=True,
     )
     watchdog.start()
@@ -1149,7 +1149,7 @@ def run_stdio_server() -> None:
     prewarm_screen_dom(background=True)
     has_key = bool(resolve_gemini_api_key(SETTINGS.project_root / ".env"))
     TELEMETRY.info(
-        "Starting human-computer-use MCP server v%s (pid=%d, DISPLAY=%s, gemini_key=%s, model=%s, log_dir=%s)",
+        "Starting jist-computer-use MCP server v%s (pid=%d, DISPLAY=%s, gemini_key=%s, model=%s, log_dir=%s)",
         __version__,
         os.getpid(),
         os.environ.get("DISPLAY") or "<unset>",

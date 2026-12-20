@@ -1271,9 +1271,9 @@ def build_chrome_launch_command(
         dpy_num = active_dpy.lstrip(":").split(".", 1)[0] or "99"
         xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
         proxy_base = (
-            Path(xdg_runtime) / "hcu"
+            Path(xdg_runtime) / "jcu"
             if (xdg_runtime and os.path.isdir(xdg_runtime))
-            else Path(f"/tmp/hcu_uid{os.getuid()}")
+            else Path(f"/tmp/jcu_uid{os.getuid()}")
         )
         proxy_sock = proxy_base / f"dbus_proxy_{dpy_num}.sock"
         if not proxy_sock.exists() and shutil.which("xdg-dbus-proxy"):

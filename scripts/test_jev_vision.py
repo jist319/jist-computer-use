@@ -24,8 +24,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from human_computer_use.config import SETTINGS, resolve_gemini_api_key
-from human_computer_use.decision_client import (
+from jist_computer_use.config import SETTINGS, resolve_gemini_api_key
+from jist_computer_use.decision_client import (
     DECISION_CLIENT,
     DecisionConfigError,
     capture_native_pil,

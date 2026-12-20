@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from human_computer_use import desktop_ops
-from human_computer_use.batch import execute_batch_steps
-from human_computer_use.config import Settings
-from human_computer_use.desktop_ops import is_file_picker_window, select_file_dialog_impl
-from human_computer_use.logger import TelemetryLogger, read_action_records
+from jist_computer_use import desktop_ops
+from jist_computer_use.batch import execute_batch_steps
+from jist_computer_use.config import Settings
+from jist_computer_use.desktop_ops import is_file_picker_window, select_file_dialog_impl
+from jist_computer_use.logger import TelemetryLogger, read_action_records
 
 
 def test_is_file_picker_window_excludes_maximized_browser_tab() -> None:

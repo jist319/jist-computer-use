@@ -9,9 +9,9 @@ from typing import Any
 import httpx2
 from PIL import Image as PILImage
 
-from human_computer_use import screen_dom, smart_flow
-from human_computer_use.config import Settings
-from human_computer_use.decision_client import (
+from jist_computer_use import screen_dom, smart_flow
+from jist_computer_use.config import Settings
+from jist_computer_use.decision_client import (
     GeminiDecisionClient,
     SiteMemoryStore,
     build_grid_criteria,
@@ -20,7 +20,7 @@ from human_computer_use.decision_client import (
     render_numbered_grid_jpeg,
     resolve_grid_choice_to_region,
 )
-from human_computer_use.logger import TelemetryLogger
+from jist_computer_use.logger import TelemetryLogger
 
 
 def _make_test_settings(tmp_path: Path) -> Settings:
@@ -117,7 +117,7 @@ def test_l1_pure_text_zero_image_upload_and_l2_grid_escalation_for_blank_input(
 ) -> None:
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
-    monkeypatch.delenv("HCU_GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("JCU_GEMINI_API_KEY", raising=False)
     settings = _make_test_settings(tmp_path)
     tlog = TelemetryLogger(settings)
 
@@ -128,7 +128,7 @@ def test_l1_pure_text_zero_image_upload_and_l2_grid_escalation_for_blank_input(
             {"text": "标题：", "box": {"left": 500, "top": 480, "right": 580, "bottom": 520}},
         ]
     )
-    monkeypatch.setattr("human_computer_use.screen_dom.extract_screen_dom", lambda frame=None, **kw: snap)
+    monkeypatch.setattr("jist_computer_use.screen_dom.extract_screen_dom", lambda frame=None, **kw: snap)
 
     recorded_requests: list[dict[str, Any]] = []
 
@@ -288,7 +288,7 @@ def test_smart_flow_batches_same_screen_fields_in_l1_zero_image_and_saves_site_m
             {"text": "添加正文描述", "box": {"left": 520, "top": 430, "right": 1220, "bottom": 560}},
         ]
     )
-    monkeypatch.setattr("human_computer_use.screen_dom.extract_screen_dom", lambda frame=None, **kw: snap)
+    monkeypatch.setattr("jist_computer_use.screen_dom.extract_screen_dom", lambda frame=None, **kw: snap)
 
     api_calls = 0
 
@@ -401,7 +401,7 @@ def test_smart_flow_local_auto_healing_dismisses_popup_and_waits_loading(
     )
     snaps = [popup_snap, ready_snap]
     monkeypatch.setattr(
-        "human_computer_use.screen_dom.extract_screen_dom",
+        "jist_computer_use.screen_dom.extract_screen_dom",
         lambda frame=None, **kw: snaps.pop(0) if len(snaps) > 1 else snaps[0],
     )
 
@@ -496,7 +496,7 @@ def test_smart_flow_guards_final_publish_and_captcha_walls(tmp_path: Path, monke
     snap = _make_fake_snap(
         [{"text": "请拖动滑块完成拼图", "box": {"left": 900, "top": 600, "right": 1400, "bottom": 650}}]
     )
-    monkeypatch.setattr("human_computer_use.screen_dom.extract_screen_dom", lambda frame=None, **kw: snap)
+    monkeypatch.setattr("jist_computer_use.screen_dom.extract_screen_dom", lambda frame=None, **kw: snap)
 
     def _captcha_handler(_req: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(
@@ -538,7 +538,7 @@ def test_autonomous_goal_loop_navigates_multiple_steps_without_llm_roundtrip(
             {"text": "作品明细列表", "box": {"left": 420, "top": 210, "right": 620, "bottom": 250}},
         ]
     )
-    monkeypatch.setattr("human_computer_use.screen_dom.extract_screen_dom", lambda frame=None, **kw: snap)
+    monkeypatch.setattr("jist_computer_use.screen_dom.extract_screen_dom", lambda frame=None, **kw: snap)
     monkeypatch.setattr(smart_flow, "extract_screen_dom", lambda frame=None, **kw: snap)
 
     step_counter = 0
@@ -632,7 +632,7 @@ def test_space_confirmed_hashtags_guarantee_strict_single_space_and_no_newlines(
     between adjacent `#hashtags` (and between preceding title text and `#tag1`), with ZERO newlines
     and ZERO double spaces across all input variations.
     """
-    from human_computer_use import desktop_ops
+    from jist_computer_use import desktop_ops
 
     settings = _make_test_settings(tmp_path)
     tlog = TelemetryLogger(settings)
@@ -758,7 +758,7 @@ def test_borderline_l2_grid_confidence_rescued_when_highly_visible(
     settings = _make_test_settings(tmp_path)
     tlog = TelemetryLogger(settings)
     empty_snap = _make_fake_snap([])
-    monkeypatch.setattr("human_computer_use.screen_dom.extract_screen_dom", lambda frame=None, **kw: empty_snap)
+    monkeypatch.setattr("jist_computer_use.screen_dom.extract_screen_dom", lambda frame=None, **kw: empty_snap)
 
     def _borderline_handler(req: httpx2.Request) -> httpx2.Response:
         body = json.loads(req.read().decode("utf-8"))
@@ -834,7 +834,7 @@ def test_l2_large_box_synergy_ocr_anchor_rescue_and_progress_wait(
     2) Distinctive OCR spatial anchor (`S13_FD`) injects cell hint into L2 and rescues tiny adjacent `▶` icon.
     3) `wait_until_text_local` extends timeout dynamically while upload percentage (`18% -> 62%`) advances.
     """
-    from human_computer_use.decision_client import find_ocr_spatial_anchors
+    from jist_computer_use.decision_client import find_ocr_spatial_anchors
 
     settings = _make_test_settings(tmp_path)
     tlog = TelemetryLogger(settings)

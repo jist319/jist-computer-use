@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from human_computer_use import desktop_ops, x11_driver
-from human_computer_use.config import load_settings
-from human_computer_use.desktop_ops import (
+from jist_computer_use import desktop_ops, x11_driver
+from jist_computer_use.config import load_settings
+from jist_computer_use.desktop_ops import (
     build_chrome_launch_command,
     get_recorded_window_profiles,
     list_chrome_profiles,
@@ -17,7 +17,7 @@ from human_computer_use.desktop_ops import (
     record_window_profile,
     resolve_chrome_profile,
 )
-from human_computer_use.x11_driver import is_virtual_display, resolve_display_target
+from jist_computer_use.x11_driver import is_virtual_display, resolve_display_target
 
 
 def test_display_alias_resolution(monkeypatch) -> None:
@@ -45,15 +45,15 @@ def test_is_virtual_display(monkeypatch) -> None:
 
 
 def test_dotenv_display_config_loading(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.delenv("HCU_DISPLAY", raising=False)
-    monkeypatch.delenv("HCU_HOST_DISPLAY", raising=False)
-    monkeypatch.delenv("HCU_AUTO_START_VIRTUAL_DISPLAY", raising=False)
+    monkeypatch.delenv("JCU_DISPLAY", raising=False)
+    monkeypatch.delenv("JCU_HOST_DISPLAY", raising=False)
+    monkeypatch.delenv("JCU_AUTO_START_VIRTUAL_DISPLAY", raising=False)
     monkeypatch.setenv("DISPLAY", ":1")
 
     profile_dir = tmp_path / "chrome-agent"
     dotenv = tmp_path / ".env"
     dotenv.write_text(
-        f"HCU_DISPLAY=:99\nHCU_HOST_DISPLAY=:1\nHCU_CHROME_USER_DATA_DIR={profile_dir}\n",
+        f"JCU_DISPLAY=:99\nJCU_HOST_DISPLAY=:1\nJCU_CHROME_USER_DATA_DIR={profile_dir}\n",
         encoding="utf-8",
     )
 
@@ -104,9 +104,9 @@ def test_build_chrome_launch_command_virtual_vs_host(tmp_path: Path, monkeypatch
 
 
 def test_auto_open_viewer_setting_and_host_skip(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.delenv("HCU_AUTO_OPEN_VIEWER", raising=False)
+    monkeypatch.delenv("JCU_AUTO_OPEN_VIEWER", raising=False)
     dotenv = tmp_path / ".env"
-    dotenv.write_text("HCU_AUTO_OPEN_VIEWER=false\n", encoding="utf-8")
+    dotenv.write_text("JCU_AUTO_OPEN_VIEWER=false\n", encoding="utf-8")
     cfg = load_settings(dotenv_path=dotenv)
     assert cfg.auto_open_viewer is False
 
@@ -182,7 +182,7 @@ def test_surgical_google_cookie_sync_preserves_other_agent_sites(tmp_path: Path)
 def test_chrome_multi_profile_resolution_and_safety_guard(tmp_path: Path, monkeypatch) -> None:
     import json
 
-    from human_computer_use import concurrency
+    from jist_computer_use import concurrency
 
     agent_dir = tmp_path / "chrome-agent"
     agent_dir.mkdir(parents=True)
@@ -281,9 +281,9 @@ def test_chrome_memory_saver_and_25min_idle_hibernation(tmp_path: Path, monkeypa
     import json
     import time
 
-    from human_computer_use import concurrency
-    from human_computer_use.concurrency import touch_display_activity
-    from human_computer_use.desktop_ops import (
+    from jist_computer_use import concurrency
+    from jist_computer_use.concurrency import touch_display_activity
+    from jist_computer_use.desktop_ops import (
         ensure_chrome_memory_saver_configured,
         hibernate_idle_virtual_chrome,
     )

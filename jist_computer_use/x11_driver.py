@@ -138,7 +138,7 @@ def is_pip_monitor_running(display: str | None = None) -> bool:
     target = (display or get_active_display()).strip()
     safe_key = "".join(c if (c.isalnum() or c in "_.-") else "_" for c in target)
     xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-    base = Path(xdg) / "hcu" if (xdg and os.path.isdir(xdg)) else Path(f"/tmp/hcu_uid{os.getuid()}")
+    base = Path(xdg) / "jcu" if (xdg and os.path.isdir(xdg)) else Path(f"/tmp/jcu_uid{os.getuid()}")
     lock_file = base / f"monitor_{safe_key}.lock"
     if not lock_file.is_file():
         return False

@@ -1,17 +1,17 @@
 ---
-name: human-computer-use
+name: jist-computer-use
 description: >-
   High-speed, zero-CDP desktop and creator-platform automation via the
-  human-computer-use MCP server (Local ONNX RapidOCR Screen DOM + Gemini Decision 2
+  jist-computer-use (JistComputerUse) MCP server (Local ONNX RapidOCR Screen DOM + Gemini Decision 2
   L1 pure-text / L2 15x15 visual grid autopilot + HumanMoveMouse physical X11 trajectories). MUST read
-  before calling any human-computer-use MCP tool, pulling creator analytics/platform
+  before calling any jist-computer-use MCP tool, pulling creator analytics/platform
   data (抖音, 小红书, 快手, B站, 视频号, X, YouTube), publishing videos/posts, or
   operating local Linux X11 GUI apps (Chrome, WPS, WeChat).
 ---
 
-# `human-computer-use` High-Speed Playbook (v2.8+)
+# `jist-computer-use` (JistComputerUse) High-Speed Playbook (v2.9+)
 
-`human-computer-use` combines three zero-CDP layers so desktop & creator-platform tasks run **5–12x faster** without returning heavy screenshots or forcing single-step round-trips to the main LLM:
+`jist-computer-use` combines three zero-CDP layers so desktop & creator-platform tasks run **5–12x faster** without returning heavy screenshots or forcing single-step round-trips to the main LLM:
 1. **Local ONNX Screen DOM + Local Micro-Loops (`get_screen_map`, `click_element`, `wait_until_text`, `scroll_to_text`, `hover_element`, ~0.5s)**: Converts the live `2560x1600` X11 screen into a compact row-aligned `[#ID]` text & table map via local `RapidOCR` (zero image tokens), waits for upload completion locally, and scrolls long forms or time-picker drums (`18` / `07`) in 1 local step.
 2. **Gemini Decision 2 (`gemini-decision-2`) L1 Pure-Text + L2 15x15 Visual Grid Engine (`run_smart_flow` / `jev_autopilot`, ~0.6s/step, 0 output tokens)**:
    - **L1 Pure-Text (~85% of steps, ZERO image upload, ~100ms)**: Matches `locate_and_click` / `locate_and_fill` against `RapidOCR` `[#ID]` text & coordinates in pure text, and locally auto-heals transient loading states or popup overlays!

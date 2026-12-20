@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Environment & performance self-check for human-computer-use (does not move the cursor)."""
+"""Environment & performance self-check for JistComputerUse (`jist-computer-use`, does not move the cursor)."""
 
 from __future__ import annotations
 
@@ -13,15 +13,15 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from human_computer_use import __version__
-from human_computer_use.config import SETTINGS
-from human_computer_use.mcp_server import collect_environment_diagnostics
-from human_computer_use.screen_dom import extract_screen_dom, prewarm_screen_dom
-from human_computer_use.x11_driver import capture_raw_jpeg_bytes, get_controller
+from jist_computer_use import __version__
+from jist_computer_use.config import SETTINGS
+from jist_computer_use.mcp_server import collect_environment_diagnostics
+from jist_computer_use.screen_dom import extract_screen_dom, prewarm_screen_dom
+from jist_computer_use.x11_driver import capture_raw_jpeg_bytes, get_controller
 
 
 def main() -> int:
-    print(f"=== human-computer-use v{__version__} Environment Doctor ===\n")
+    print(f"=== JistComputerUse (jist-computer-use) v{__version__} Environment Doctor ===\n")
     diag = collect_environment_diagnostics()
 
     ok = True
@@ -113,7 +113,7 @@ def main() -> int:
     if mcp_cfg_path.is_file():
         try:
             cfg = json.loads(mcp_cfg_path.read_text(encoding="utf-8"))
-            entry = (cfg.get("mcpServers") or {}).get("human-computer-use") or {}
+            entry = (cfg.get("mcpServers") or {}).get("jist-computer-use") or {}
             expected_server = str(PROJECT_ROOT / "server.py")
             actual_args = entry.get("args") or []
             if expected_server in actual_args:

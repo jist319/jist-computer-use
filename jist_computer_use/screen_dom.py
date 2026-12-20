@@ -1,4 +1,4 @@
-"""Local ONNX Screen DOM extractor (`RapidOCR`) for human-computer-use.
+"""Local ONNX Screen DOM extractor (`RapidOCR`) for JistComputerUse (`jist-computer-use`).
 
 Converts raw X11 desktop screenshots into a compact, LLM-friendly structured map:
 - Every visible text button, menu item, tab, label, and table metric gets an integer
@@ -74,7 +74,7 @@ def prewarm_screen_dom(background: bool = True) -> None:
             TELEMETRY.debug("ScreenDOM prewarm skipped: %s", exc)
 
     if background:
-        threading.Thread(target=_warm, args=(0.25,), name="hcu-ocr-prewarm", daemon=True).start()
+        threading.Thread(target=_warm, args=(0.25,), name="jcu-ocr-prewarm", daemon=True).start()
     else:
         _warm(0.0)
 

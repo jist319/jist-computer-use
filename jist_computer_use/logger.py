@@ -1,4 +1,4 @@
-"""Dual-channel logging and structured telemetry for human-computer-use.
+"""Dual-channel logging and structured telemetry for JistComputerUse (`jist-computer-use`).
 
 IMPORTANT (MCP stdio safety):
 Never write logs to sys.stdout, because MCP stdio transport uses stdout exclusively
@@ -68,7 +68,7 @@ class TelemetryLogger:
 
         self.settings.log_dir.mkdir(parents=True, exist_ok=True)
 
-        logger_name = f"human_computer_use.{id(self)}"
+        logger_name = f"jist_computer_use.{id(self)}"
         self.logger = logging.getLogger(logger_name)
         level = getattr(logging, self.settings.log_level, logging.INFO)
         self.logger.setLevel(level)
@@ -97,7 +97,7 @@ class TelemetryLogger:
         stderr_handler.addFilter(self._inject_session_filter)
         self.logger.addHandler(stderr_handler)
 
-        action_logger_name = f"human_computer_use.actions.{id(self)}"
+        action_logger_name = f"jist_computer_use.actions.{id(self)}"
         self._action_logger = logging.getLogger(action_logger_name)
         self._action_logger.setLevel(logging.INFO)
         self._action_logger.propagate = False

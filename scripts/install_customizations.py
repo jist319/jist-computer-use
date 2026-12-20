@@ -12,8 +12,8 @@ import shutil
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-SRC_RULE = PROJECT_ROOT / "customizations" / "rules" / "human-computer-use.md"
-SRC_SKILL_DIR = PROJECT_ROOT / "customizations" / "skills" / "human-computer-use"
+SRC_RULE = PROJECT_ROOT / "customizations" / "rules" / "jist-computer-use.md"
+SRC_SKILL_DIR = PROJECT_ROOT / "customizations" / "skills" / "jist-computer-use"
 
 
 def _install_item(src: Path, dst: Path, use_copy: bool) -> str:
@@ -36,7 +36,7 @@ def _install_item(src: Path, dst: Path, use_copy: bool) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Install global Antigravity rules & skills for human-computer-use"
+        description="Install global Antigravity rules & skills for jist-computer-use"
     )
     parser.add_argument(
         "--config-dir",
@@ -52,8 +52,13 @@ def main() -> int:
     args = parser.parse_args()
 
     cfg_dir: Path = args.config_dir.expanduser().resolve()
-    dst_rule = cfg_dir / "rules" / "human-computer-use.md"
-    dst_skill = cfg_dir / "skills" / "human-computer-use"
+    # Remove legacy human-computer-use symlinks if still present
+    for legacy in (cfg_dir / "rules" / "human-computer-use.md", cfg_dir / "skills" / "human-computer-use"):
+        if legacy.is_symlink() or legacy.is_file():
+            legacy.unlink()
+
+    dst_rule = cfg_dir / "rules" / "jist-computer-use.md"
+    dst_skill = cfg_dir / "skills" / "jist-computer-use"
 
     mode_rule = _install_item(SRC_RULE, dst_rule, use_copy=args.copy)
     mode_skill = _install_item(SRC_SKILL_DIR, dst_skill, use_copy=args.copy)

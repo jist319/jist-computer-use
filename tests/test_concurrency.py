@@ -11,8 +11,8 @@ from typing import Any
 
 import pytest
 
-from human_computer_use import desktop_ops, x11_driver
-from human_computer_use.concurrency import (
+from jist_computer_use import desktop_ops, x11_driver
+from jist_computer_use.concurrency import (
     DisplayLockTimeoutError,
     display_lock,
     get_other_claimed_windows,
@@ -20,7 +20,7 @@ from human_computer_use.concurrency import (
     pin_session_window,
     yield_display_lock,
 )
-from human_computer_use.desktop_ops import build_chrome_launch_command, open_chrome_tabs_impl
+from jist_computer_use.desktop_ops import build_chrome_launch_command, open_chrome_tabs_impl
 
 
 def _child_hold_lock(lock_dir_str: str, ready_evt: Any, release_evt: Any, out_q: Any) -> None:
@@ -204,9 +204,9 @@ def test_window_claims_prune_dead_pids_and_auto_new_window(tmp_path: Path, monke
 
 
 def test_claim_ttl_expiry_and_single_window_atomic_rotation(tmp_path: Path, monkeypatch) -> None:
-    from human_computer_use import concurrency
-    from human_computer_use.concurrency import record_window_activity
-    from human_computer_use.desktop_ops import (
+    from jist_computer_use import concurrency
+    from jist_computer_use.concurrency import record_window_activity
+    from jist_computer_use.desktop_ops import (
         record_window_profile,
         reap_stale_ephemeral_chrome_windows,
     )

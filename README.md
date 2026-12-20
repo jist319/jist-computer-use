@@ -1,80 +1,84 @@
-# human-computer-use (v2.6.0)
+<p align="center">
+  <img src="assets/banner.jpg" alt="JistComputerUse — Stealth Human-Trajectory Desktop Autopilot for AI Agents" width="100%" />
+</p>
 
-面向 **Debian / Linux X11** 桌面的高速拟人鼠标轨迹 **Model Context Protocol (MCP) Server**（集成 **本地 ONNX `RapidOCR` 结构化屏幕 DOM** + **TypeSafe JEV `jev-1.14.0` 毫秒级视觉闭环定位** + **`HumanMoveMouse` 零 CDP 物理轨迹**），专为 **Google Antigravity** 等支持 MCP 的 AI Agent 设计。
+<h1 align="center">JistComputerUse (<code>jist-computer-use</code> · v2.9.0)</h1>
 
-## 核心特性
+<p align="center">
+  <strong>零 CDP · 毫秒级混合视觉反射 · 独立后台桌面 AI 拟人操控引擎</strong><br/>
+  <em>Stealth Human-Trajectory Desktop Autopilot for AI Agents (MCP · Linux X11)</em>
+</p>
 
-1. **「本地 ONNX 屏幕结构化 DOM + JEV 小脑 + 大模型纯文本极速决策」（`get_screen_map` / `click_element` / `jev_autopilot`）**：
-   - **彻底消除大图思考等待（`60s -> ~0.5s`）**：内置本地 CPU ONNX `RapidOCR`（`screen_dom.py`），约 `0.5s` 将 `2560x1600` 全屏画面转化为按行对齐的 `[#1]..[#N]` 结构化文本与数据表格（`rows_view`），大模型无需看截图即可秒读各平台播放量/点赞/完播率，并通过 `click_element(id)` 零像素误差精准点击。
-   - **混合自主导航（`jev_autopilot` / `run_smart_flow`）**：将 `RapidOCR` 像素级精准文本框与 **TypeSafe JEV (`jev-1.14.0`)** 的 `choice + box + noul` 视觉定位融合——有字菜单/按钮直接命中 OCR 精确框，无字图标（`×` 关闭弹窗等）自动回退 JEV 视觉框，自动确认系统 GTK `保存(S)` 弹窗并返回纯文本 `screen_map_rows` + `downloaded_files`。
-   - **同屏多字段合并定位 & 站点记忆**：同一表单连续的标题框、正文框共享 **1 张截图 + 1 次 JEV 请求**；对低置信度小控件自动裁剪 `2560x1600` 原生高清局部图二次放大精定位，并缓存至 `logs/site_memory.json`。
-   - **全程零 Chrome 扩展、零 `chrome.debugger` (CDP)**：所有点击和输入 100% 走系统外层 X11 + `HumanMoveMouse`，兼顾极速与最高风控隐蔽性。
+---
 
-1. **原生 `Xlib` 极速拟人鼠标轨迹**：
-   - 基于 [`Tomotsugu-dev/HumanMoveMouse`](https://github.com/Tomotsugu-dev/HumanMoveMouse) 的真人采样统计模型（`PCA + GMM`），保留非对称加减速 `dt`、自然弧度与微颤。
-   - 使用 `python-xlib` (`XTEST`) 持久连接（带断线自动重连）与单调时钟截止时间调度，单次跨屏滑行仅需 `0.2s~0.4s`。
-   - 保留物理紧急中止保护：鼠标滑行期间将物理鼠标猛推至屏幕最左上角 `(0, 0)` 即可立即中断。
-2. **零无障碍树 / 零浏览器自动化注入**：
-   - 纯系统级 `X11` 截屏与原生输入，不依赖 `AT-SPI2` 无障碍合成点击，不向浏览器注入 CDP / WebDriver 协议，可直接操作日常已登录的真实 Chrome 与本地桌面应用。
-3. **`run_batch` 批量连招执行**：
-   - 支持在单次大模型轮次内连续执行“点击 -> 清空输入标题 -> 填写正文 -> 自动添加多个 `#话题` -> 拖拽/滚动页面 -> 系统文件框选文件”，大幅减少多模态往返耗时。
-4. **`select_file_dialog` 安全一秒选文件 & `open_chrome_tabs` 多标签页并行**：
-   - 针对 Linux GTK / Portal 文件选择框通过 `Ctrl + L` 自动粘贴绝对路径确认；内置**防误触浏览器地址栏保护**（未检测到文件弹窗时自动中止 `Ctrl + L`）。
-5. **双通道轮转日志与耗时瓶颈遥测（`logs/`）**：
-   - **`logs/server.log`**：人类可读的运行日志（含会话 ID、坐标换算、窗口状态、异常堆栈，自动按体积轮转）。
-   - **`logs/actions.jsonl`**：结构化动作与耗时审计日志，自动记录每次调用的**本地执行耗时（`duration_ms`）**与**大模型看图思考间隔（`idle_gap_ms`）**，支持一键分析耗时瓶颈并回放坐标轨迹。
-   - **`logs/error_shots/`**：工具或批量步骤失败时自动抓取现场桌面快照并自动清理旧文件（默认保留最近 30 张）。
+**JistComputerUse**（简称 **JCU**，MCP Server ID：`jist-computer-use`）是面向 **Debian / Linux X11** 桌面的高速隐形 **Model Context Protocol (MCP) Server**，专为 **Google Antigravity** 等多并发 AI Agent 工作流打造。它将 **`:99` 隔离后台桌面（含 60 FPS 画中画实时监控与一键接管）**、**本地 ONNX `RapidOCR` 结构化屏幕 DOM**、**Google `gemini-decision-2` L1/L2 毫秒级零输出 Token 视觉小脑** 与 **`HumanMoveMouse` 真人物理鼠标轨迹** 合为一炉——既能零打扰后台全速跑通多平台发布与数据采集，又彻底杜绝 CDP / WebDriver 注入痕迹。
+
+## 核心架构特性
+
+1. **`:99` 独立后台虚拟桌面 + 60 FPS 画中画监控窗（`agent_desktop.sh` / `agent_monitor.py`）**：
+   - 默认在独立后台 `2560x1600x24` `TigerVNC (:99)` + `Openbox` + 真机 NVIDIA RTX Vulkan WebGL 加速的独立 Chrome（`~/.config/google-chrome-agent`）中运行，**100% 不抢占主屏幕 `:1` 的物理鼠标、焦点与剪贴板**。
+   - 自带基于 POSIX MIT-SHM 零拷贝的 `800x500` 画中画悬浮窗（`JCU · 后台 (:99)`），实时渲染虚拟光标尾迹，点击 **「接管操作」** 即可原地注入键鼠与宿主机中文输入法（并支持 `switch_display("host" | "virtual")` 动态切换主副桌面）。
+   - **跨会话 `flock` 并发安全与自动休眠**：支持多个 Antigravity 会话同时共享 `:99`（按会话自动锁定专属 Chrome 窗口，上传等待期间协作让锁；闲置 25 分钟自动休眠释放内存并保留全部 Cookie）。
+2. **本地 ONNX 屏幕 DOM + `gemini-decision-2` 双层极速定位（`60s -> ~0.5s`）**：
+   - **本地屏幕结构化 DOM（`screen_dom.py`）**：CPU 本地 `RapidOCR` 约 `0.5s` 将 `2560x1600` 画面解析为按行对齐的 `[#1]..[#N]` 文本与数据表格（零图片 Token 开销）。
+   - **L1 纯文本决策（~100ms，0 图片上传）+ L2 按需 `15x15` 二段式视觉网格精定位（~280ms）**：在单次 `run_smart_flow` 中连续串联 6–12 步语义动作（`locate_and_click`、`locate_and_fill`、`locate_and_hover`、`wait_until_text`、`scroll_to_text`），遇到无字开关/空白输入框自动升级 L2 网格定位，并在本地自动消解加载态与弹窗。
+3. **零 CDP / 零无障碍合成点击的真人运动学（`x11_driver.py` / `human_kinematics.py`）**：
+   - 基于 [`HumanMoveMouse`](https://github.com/Tomotsugu-dev/HumanMoveMouse) 真人统计模型（`PCA + GMM`）+ 二维截断高斯落点分布 + 对数正态微时序按键和弦，跨屏滑行仅需 `0.2s~0.4s`。
+   - 保留物理左上角 `(0, 0)` 紧急刹停保护，以及 `select_file_dialog` 防误触浏览器地址栏的 `is_file_picker_window` 双重校验。
+4. **双通道轮转日志与耗时瓶颈遥测（`logs/`）**：
+   - `logs/server.log` 可读运行日志、`logs/actions.jsonl` 结构化动作与 Token 审计日志（区分本地执行 ms、L1/L2 决策 ms 与主模型思考等待间隔 ms），以及 `logs/error_shots/` 异常现场自动快照。
 
 ---
 
 ## 目录结构
 
 ```text
-HumanComputerUse/
-├── AGENTS.md                   # Antigravity 项目级工作区规则（自动加载）
-├── ROADMAP.md                  # 版本演进与下一步多平台提速路线图
+JistComputerUse/
+├── assets/                     # JistComputerUse 品牌视觉资产（banner.jpg / logo.jpg / icon.svg / icon.png）
+├── AGENTS.md                   # Antigravity 工作区级工程规范
+├── ROADMAP.md                  # 版本演进路线图
 ├── README.md                   # 项目说明文档
-├── pyproject.toml              # 包定义、脚本入口与 pytest 配置
+├── pyproject.toml              # 包定义与双 CLI 入口（jist-computer-use / jcu）
 ├── requirements.txt            # 运行时依赖列表
-├── .env.example                # 日志与轨迹参数环境变量模板
+├── .env.example                # JCU_* 环境变量配置模板（向下兼容 HCU_*）
 ├── server.py                   # MCP stdio 启动入口（支持 --doctor 自检）
-├── human_computer_use/         # 核心模块化包
-│   ├── config.py               # 环境变量与路径配置管理
-│   ├── logger.py               # 双通道轮转日志（server.log + actions.jsonl）与失败快照
-│   ├── x11_driver.py           # Xlib XTEST 拟人轨迹驱动、截屏与坐标自适应缩放
-│   ├── desktop_ops.py          # 窗口管理、防乱码粘贴、安全文件弹窗选择、保存弹窗确认、Chrome 标签控制
-│   ├── screen_dom.py           # 本地 ONNX RapidOCR 结构化屏幕 DOM 提取与行对齐 [#ID] 映射
-│   ├── jev_client.py           # TypeSafe JEV (jev-1.14.0) 视觉定位与 DOM choice 混合路由客户端
-│   ├── smart_flow.py           # run_smart_flow / jev_autopilot / click_element 闭环执行引擎
-│   ├── batch.py                # run_batch 多步批量执行引擎
-│   └── mcp_server.py           # MCP 工具注册与遥测包装
+├── jist_computer_use/          # 核心 Python 包
+│   ├── config.py               # JCU_* 配置中心与 GEMINI_API_KEY 动态热加载
+│   ├── logger.py               # 双通道轮转日志与失败现场快照
+│   ├── x11_driver.py           # Xlib XTEST 拟人轨迹驱动、截屏与双桌面切换
+│   ├── human_kinematics.py     # 2D 高斯框内落点、生理微时序与阻尼滚轮规划
+│   ├── desktop_ops.py          # 窗口焦点、UTF-8 粘贴、安全文件选择框、单窗口标签复用
+│   ├── concurrency.py          # 跨进程 flock 显示锁与多会话 Chrome 窗口隔离
+│   ├── screen_dom.py           # 本地 ONNX RapidOCR 结构化屏幕 DOM 提取
+│   ├── decision_client.py      # Gemini Decision 2 (L1 纯文本 + L2 15x15 视觉网格) 客户端
+│   ├── smart_flow.py           # run_smart_flow / jev_autopilot / click_element 闭环引擎
+│   ├── batch.py                # run_batch 确定性批量动作引擎
+│   └── mcp_server.py           # MCPServer("jist-computer-use") 与 22 个工具封装
 ├── scripts/
-│   ├── doctor.py               # X11 显示、系统依赖、JEV Key、轨迹与截图速度自检工具
-│   ├── install_customizations.py # 一键将全局提速 Rule 与 Skill 软链接挂载到 ~/.gemini/config/
-│   ├── log_report.py           # actions.jsonl 耗时拆解（本地执行 vs JEV vs 大模型思考）报表工具
-│   └── test_jev_vision.py      # 当前桌面 JEV 视觉定位毫秒测速与绿框预览生成工具
-├── customizations/             # 跨项目生效的 Antigravity 全局提速 Rule 与 Skill 备份源码
-├── tests/                      # pytest 单元测试套件
-└── logs/                       # 运行时日志输出目录（已被 .gitignore 忽略）
+│   ├── agent_desktop.sh        # :99 后台 TigerVNC 桌面与 Vulkan Chrome 生命周期管理器
+│   ├── agent_monitor.py        # 60 FPS XShm 零拷贝画中画悬浮监控窗与原地接管
+│   ├── sync_chrome_google.py   # 宿主机 Chrome Google/YouTube 登录态无损同步工具
+│   ├── doctor.py               # X11、依赖二进制、API Key、轨迹与 MCP 注册一键自检
+│   ├── install_customizations.py # 一键挂载全局 Rule & Skill 软链接至 ~/.gemini/config/
+│   ├── log_report.py           # actions.jsonl 耗时拆解与成本统计报表
+│   └── test_jev_vision.py      # 实时桌面 L1/L2 视觉定位基准测试工具
+├── customizations/             # 跨项目生效的全局 Rule & Skill 源码
+└── tests/                      # pytest 单元测试套件
 ```
 
 ---
 
-## 系统依赖与安装部署（Debian / Ubuntu X11）
+## 快速安装与自检（Debian / Ubuntu X11）
 
 ```bash
-sudo apt update && sudo apt install -y xdotool wmctrl xclip x11-utils
+sudo apt update && sudo apt install -y xdotool wmctrl xclip x11-utils tigervnc-standalone-server tigervnc-viewer openbox xcompmgr xdg-dbus-proxy
 
-uv venv .venv --python 3.11
-uv pip install --python .venv/bin/python -r requirements.txt
-uv pip install --python .venv/bin/python pytest
-```
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
 
-运行环境自检与单元测试：
-
-```bash
+# 运行单元测试与环境自检（也可直接运行 .venv/bin/jcu --doctor）
+.venv/bin/python -m pytest -q
 .venv/bin/python scripts/doctor.py
-.venv/bin/python -m pytest
 ```
 
 ---
@@ -84,10 +88,10 @@ uv pip install --python .venv/bin/python pytest
 ```json
 {
   "mcpServers": {
-    "human-computer-use": {
-      "command": "/path/to/HumanComputerUse/.venv/bin/python",
+    "jist-computer-use": {
+      "command": "/path/to/JistComputerUse/.venv/bin/python",
       "args": [
-        "/path/to/HumanComputerUse/server.py"
+        "/path/to/JistComputerUse/server.py"
       ],
       "env": {
         "PATH": "/home/your-user/.local/bin:/usr/local/bin:/usr/bin:/bin"
@@ -97,74 +101,57 @@ uv pip install --python .venv/bin/python pytest
 }
 ```
 
-修改代码或配置后，在 Antigravity 界面打开 **Additional Options (`...`) > MCP Servers** 刷新连接即可生效。
-
-同时可一键挂载跨项目全局提速规则与技能（软链接至 `~/.gemini/config/`，让其他所有项目自动优先调用 `run_smart_flow`）：
+一键安装跨项目全局提速规则与技能（软链接至 `~/.gemini/config/`）：
 
 ```bash
 .venv/bin/python scripts/install_customizations.py
 ```
 
+修改代码或配置后，在 Antigravity 界面打开 **Additional Options (`...`) > MCP Servers** 点击刷新即可热重载。
+
 ---
 
-## 配置 TypeSafe JEV API Key（热生效，无需重启）
+## `:99` 后台桌面与环境变量配置（`.env` 热生效）
 
-编辑项目根目录下的 `.env` 文件，填入你在 `https://console.typesafe.ai/home` 获取的 API Key（服务支持动态热读取 `.env`，保存后立即生效）：
+复制 `.env.example` 为 `.env` 并填入 `GEMINI_API_KEY`（支持保存即热生效，无需重启 MCP；同时兼容旧版 `HCU_*` 变量名）：
 
 ```ini
-TYPESAFE_API_KEY=你的_TypeSafe_API_Key
+GEMINI_API_KEY=你的_Gemini_API_Key
+JCU_DISPLAY=:99
+JCU_HOST_DISPLAY=:1
+JCU_AUTO_START_VIRTUAL_DISPLAY=true
+JCU_AUTO_OPEN_VIEWER=true
 ```
 
-保存后可在终端一键实测当前桌面视觉定位速度与准度（不会移动鼠标，并会在 `logs/jev_last_preview.jpg` 生成带绿色边界框的预览图）：
+常用 `:99` 后台桌面运维命令：
 
 ```bash
-.venv/bin/python scripts/test_jev_vision.py
-# 或指定要寻找的界面控件：
-.venv/bin/python scripts/test_jev_vision.py --target "上传视频按钮" --target "浏览器地址栏"
+./scripts/agent_desktop.sh status        # 查看 :99 运行状态、窗口列表与总内存占用
+./scripts/agent_desktop.sh monitor       # 打开 800x500 60FPS 画中画实时监控窗（支持一键接管）
+./scripts/agent_desktop.sh view          # 打开完整 1:1 TigerVNC 交互窗口（用于首次扫码登录）
+./scripts/agent_desktop.sh clean-chrome  # 优雅关闭后台 Chrome 释放内存（保留全部登录态）
+./scripts/agent_desktop.sh stop          # 完全停止 :99 后台桌面（下次调用 MCP 工具时自动秒级唤醒）
 ```
 
 ---
 
-## 日志查看与耗时瓶颈分析
-
-可复制 `.env.example` 为 `.env` 自定义日志级别、轮转大小或文本脱敏开关（`HCU_REDACT_TEXT=true`）：
-
-```bash
-# 实时查看可读运行日志
-tail -f logs/server.log
-
-# 查看结构化动作日志与“本地键鼠耗时 vs 大模型思考耗时”拆解报表
-.venv/bin/python scripts/log_report.py
-
-# 仅查看最近 30 条动作事件或导出 JSON 统计
-.venv/bin/python scripts/log_report.py --tail 30
-.venv/bin/python scripts/log_report.py --json
-```
-
----
-
-## 提供的 MCP 工具一览（共 21 个）
+## 提供的 MCP 工具一览（共 22 个）
 
 | 工具名 | 说明 |
 | :--- | :--- |
-| `get_screen_map` | **纯文本极速读屏首选**：本地 ONNX `RapidOCR`（~0.5s）将 `2560x1600` 屏幕转化为按行对齐的 `[#ID]` 结构化文本与数据表（零图片 Token 开销，可选融合 JEV 无字图标框） |
-| `click_element` | **零误差 `[#ID]` 操作**：用 2D 高斯拟人轨迹精准点击 `get_screen_map` 返回的 `#element_id`（支持连带输入文本、`#话题`、选文件，并自动刷新纯文本屏幕字典） |
-| `jev_autopilot` | **混合自主导航首选**：只需给一句总目标，本地 `RapidOCR + JEV (choice + box)` 每 ~0.8s 自主点菜单/切标签/点下载/回车确认保存框，结束后直接返回纯文本 `screen_map_rows` 与 `downloaded_files` |
-| `run_smart_flow` | **多步/多标签闭环首选**：单轮一次性下发多平台任务流（支持 `extract_screen_map`、`click_element`、`autonomous_goal`、`optional: true` 及同屏多字段合并定位） |
-| `jev_inspect` | 通过 TypeSafe JEV (`jev-1.14.0`) 单次并发定位当前桌面多个目标控件的物理像素坐标、存在概率与页面状态 |
-| `screenshot` | 截取桌面画面（`detail="standard"` 默认 `1280x800`，`detail="high"` 原生分辨率） |
-| `run_batch` | 在单轮调用中顺序执行多步 UI 连招（含点击、拖拽、输入、加话题、选文件等），遇错即停并保存现场快照 |
-| `open_chrome_tabs` | 在当前运行中的日常 Chrome 内一次性并行打开多个 URL 标签页 |
-| `switch_chrome_tab` | 快速切换 Chrome 标签页（按 `1~9` 序号或 `next` / `prev`） |
-| `select_file_dialog` | 在已打开的 Linux GTK / Portal 文件选择框中通过 `Ctrl + L` 安全一秒选中本地文件 |
-| `click` | 沿拟人轨迹滑行至 `(x, y)` 并模拟真实手指按压-释放时长完成点击 |
-| `move_mouse` | 沿拟人轨迹平滑移动光标至 `(x, y)`（适合触发悬停展开菜单） |
-| `drag` | 拟人轨迹按住拖拽（禁止用于验证码滑块） |
-| `scroll` | 可选滑至指定位置后按自然节奏滚动鼠标滚轮 |
-| `type_text` | 防输入法拼音乱码的中英文文本输入（支持 `clear_first=true` 先清空再粘贴） |
-| `add_hashtags` | 批量输入创作者后台 `#话题` 标签（自动等待候选框弹出并回车确认） |
-| `press_key` | 发送单个按键或组合快捷键（如 `Return`、`Escape`、`ctrl+a`、`ctrl+w`） |
-| `list_windows` | 列出当前 X11 桌面所有窗口及焦点状态 |
-| `activate_window` | 按 `window_id`、`title` 或 `wm_class` 将目标窗口切至前台 |
-| `get_cursor_position` | 获取当前鼠标实时坐标与桌面物理分辨率 |
-| `get_diagnostics` | 返回 X11 连接状态、系统二进制依赖检查、日志路径以及当前会话的本地执行/大模型等待耗时统计 |
+| `run_smart_flow` | **多步闭环首选**：单轮串联 `locate_and_click` / `locate_and_fill` / `locate_and_hover` / `wait_until_text` / `scroll_to_text` / `autonomous_goal`，本地自动消解加载与弹窗 |
+| `jev_autopilot` | **混合自主导航**：给一句自然语言目标，本地 `RapidOCR + gemini-decision-2` 自主点菜单、导出表格并自动确认 GTK `保存(S)` 框 |
+| `get_screen_map` | **纯文本极速读屏**：本地 ONNX `RapidOCR`（~0.5s）将 `2560x1600` 画面转为按行对齐的 `[#ID]` 文本与数据表格（零图片 Token） |
+| `click_element` | **零误差 `[#ID]` 交互**：2D 高斯拟人轨迹点击 `#element_id`（支持连带清空输入、`#话题`、文件框选文件） |
+| `jev_inspect` | 通过 `gemini-decision-2` 并发定位当前桌面多个目标控件的物理像素坐标、置信度与页面风控状态 |
+| `switch_display` | 在 `:99` 隔离后台桌面（`"virtual"`）与 `:1` 主物理桌面（`"host"`）之间动态切换 |
+| `open_chrome_tabs` | 按 Chrome `profile` 单窗口复用规则并行打开标签页（自动轮换超 10 分钟陈旧窗口标签，多会话并发自动隔离） |
+| `switch_chrome_tab` | 快速切换 Chrome 标签页（`1~9` 序号或 `next` / `prev`） |
+| `select_file_dialog` | 在已打开的 GTK / Portal 文件选择框中通过 `Ctrl + L` 安全一秒粘贴路径选文件（带防误触地址栏保护） |
+| `add_hashtags` | 按平台规则批量输入创作者后台 `#话题`（自动适配视频号单空格、B站回车胶囊、快手 4 标签上限等） |
+| `run_batch` | 单轮顺序执行多步确定性键鼠连招，遇错即停并保存 `logs/error_shots/` 快照 |
+| `screenshot` | 截取当前活动 X11 桌面画面（`standard` `1280x800` / `high` `2560x1600`） |
+| `click` / `move_mouse` / `drag` / `scroll` | 基于 `HumanMoveMouse` 统计曲线与阻尼滚轮的底层物理指针操控（绝不用于滑块验证码） |
+| `type_text` / `press_key` | 防中文输入法干扰的 UTF-8 剪贴板输入与错峰修饰键和弦快捷键 |
+| `list_windows` / `activate_window` | 列出当前 X11 桌面所有窗口（含 Chrome Profile 映射）或按 `window_id` / `title` 激活焦点 |
+| `get_cursor_position` / `get_diagnostics` | 读取实时光标坐标及 X11、依赖二进制、API Key、会话耗时拆解遥测 |

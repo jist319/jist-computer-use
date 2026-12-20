@@ -52,9 +52,9 @@ def get_lock_dir(override_dir: Path | None = None) -> Path:
     if base is None:
         xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
         if xdg_runtime and os.path.isdir(xdg_runtime):
-            base = Path(xdg_runtime) / "hcu"
+            base = Path(xdg_runtime) / "jcu"
         else:
-            base = Path(f"/tmp/hcu_uid{os.getuid()}")
+            base = Path(f"/tmp/jcu_uid{os.getuid()}")
     base.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(base, 0o700)

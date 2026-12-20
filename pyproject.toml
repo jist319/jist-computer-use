@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "human-computer-use"
-version = "2.8.0"
-description = "High-speed human-trajectory Linux X11 Computer Use MCP server powered by HumanMoveMouse + Screen DOM + Gemini Decision 2"
+name = "jist-computer-use"
+version = "2.9.0"
+description = "JistComputerUse (JCU) — Stealth human-trajectory Linux X11 Computer Use MCP server powered by HumanMoveMouse + Screen DOM + Gemini Decision 2"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -26,11 +26,12 @@ dev = [
 ]
 
 [project.scripts]
-human-computer-use = "server:main"
+jist-computer-use = "server:main"
+jcu = "server:main"
 
 [tool.setuptools]
 py-modules = ["server"]
-packages = ["human_computer_use"]
+packages = ["jist_computer_use"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

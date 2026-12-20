@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from human_computer_use.x11_driver import CoordinateState, resolve_xy_pure
+from jist_computer_use.x11_driver import CoordinateState, resolve_xy_pure
 
 
 def test_auto_coordinate_scaling_from_downscaled_screenshot() -> None:

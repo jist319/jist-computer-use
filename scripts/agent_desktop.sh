@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# agent_desktop.sh — Isolated Background X11 Desktop (:99) for human-computer-use
+# agent_desktop.sh — Isolated Background X11 Desktop (:99) for JistComputerUse (jist-computer-use)
 #
 # Runs an isolated 2560x1600x24 TigerVNC X11 server + Openbox WM + isolated
 # Google Chrome profile (with real NVIDIA RTX GPU hardware WebGL fingerprint)
-# so `human-computer-use` operates at full speed in the background with ZERO
+# so `jist-computer-use` operates at full speed in the background with ZERO
 # interference to your physical mouse, window focus, or clipboard on DISPLAY=:1.
 #
 # Commands:
@@ -25,8 +25,8 @@ set -euo pipefail
 
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 PYTHON_BIN="$PROJECT_ROOT/.venv/bin/python"
 [[ -x "$PYTHON_BIN" ]] || PYTHON_BIN="python3"
 
@@ -43,21 +43,21 @@ if [[ -f "$PROJECT_ROOT/.env" ]]; then
   done < "$PROJECT_ROOT/.env"
 fi
 
-AGENT_DISPLAY="${HCU_DISPLAY:-:99}"
-HOST_DISPLAY="${HCU_HOST_DISPLAY:-:1}"
-GEOMETRY="${HCU_VIRTUAL_GEOMETRY:-2560x1600}"
-COLOR_DEPTH="${HCU_VIRTUAL_DEPTH:-24}"
-if [[ -n "${HCU_VIRTUAL_DPI:-}" ]]; then
-  DPI="$HCU_VIRTUAL_DPI"
+AGENT_DISPLAY="${JCU_DISPLAY:-${HCU_DISPLAY:-:99}}"
+HOST_DISPLAY="${JCU_HOST_DISPLAY:-${HCU_HOST_DISPLAY:-:1}}"
+GEOMETRY="${JCU_VIRTUAL_GEOMETRY:-${HCU_VIRTUAL_GEOMETRY:-2560x1600}}"
+COLOR_DEPTH="${JCU_VIRTUAL_DEPTH:-${HCU_VIRTUAL_DEPTH:-24}}"
+if [[ -n "${JCU_VIRTUAL_DPI:-${HCU_VIRTUAL_DPI:-}}" ]]; then
+  DPI="${JCU_VIRTUAL_DPI:-$HCU_VIRTUAL_DPI}"
 else
   HOST_XFT_DPI="$(DISPLAY="$HOST_DISPLAY" xrdb -query 2>/dev/null | awk '/Xft\.dpi:/ {print int($2)}' || true)"
   DPI="${HOST_XFT_DPI:-120}"
 fi
-CHROME_PROFILE_DIR="${HCU_CHROME_USER_DATA_DIR:-$HOME/.config/google-chrome-agent}"
+CHROME_PROFILE_DIR="${JCU_CHROME_USER_DATA_DIR:-${HCU_CHROME_USER_DATA_DIR:-$HOME/.config/google-chrome-agent}}"
 DEFAULT_GPU_FLAGS="--ozone-platform=x11 --use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist"
-CHROME_GPU_FLAGS="${HCU_CHROME_GPU_FLAGS:-$DEFAULT_GPU_FLAGS}"
+CHROME_GPU_FLAGS="${JCU_CHROME_GPU_FLAGS:-${HCU_CHROME_GPU_FLAGS:-$DEFAULT_GPU_FLAGS}}"
 
-STATE_DIR="$HOME/.config/hcu-desktop"
+STATE_DIR="$HOME/.config/jcu-desktop"
 PASSWD_FILE="$STATE_DIR/vncpasswd"
 OPENBOX_RC="$STATE_DIR/openbox-rc.xml"
 LOG_DIR="$PROJECT_ROOT/logs"
@@ -99,14 +99,14 @@ DISPLAY_NUM="${DISPLAY_NUM%%.*}"
 VNC_PORT=$((5900 + DISPLAY_NUM))
 
 if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" ]]; then
-  RUNTIME_HCU_DIR="${XDG_RUNTIME_DIR}/hcu"
+  RUNTIME_JCU_DIR="${XDG_RUNTIME_DIR}/jcu"
 else
-  RUNTIME_HCU_DIR="/tmp/hcu_uid$(id -u)"
+  RUNTIME_JCU_DIR="/tmp/jcu_uid$(id -u)"
 fi
-DBUS_PROXY_SOCK="${RUNTIME_HCU_DIR}/dbus_proxy_${DISPLAY_NUM}.sock"
+DBUS_PROXY_SOCK="${RUNTIME_JCU_DIR}/dbus_proxy_${DISPLAY_NUM}.sock"
 
-mkdir -p "$STATE_DIR" "$LOG_DIR" "$RUNTIME_HCU_DIR"
-chmod 700 "$STATE_DIR" "$RUNTIME_HCU_DIR"
+mkdir -p "$STATE_DIR" "$LOG_DIR" "$RUNTIME_JCU_DIR"
+chmod 700 "$STATE_DIR" "$RUNTIME_JCU_DIR"
 
 ensure_vnc_password() {
   if [[ ! -s "$PASSWD_FILE" ]]; then
@@ -164,7 +164,7 @@ is_openbox_alive() {
 }
 
 is_xcompmgr_alive() {
-  pgrep -u "$USER" -f -- "[x]compmgr.*hcu-${DISPLAY_NUM}" >/dev/null 2>&1 || \
+  pgrep -u "$USER" -f -- "[x]compmgr.*jcu-${DISPLAY_NUM}" >/dev/null 2>&1 || \
     pgrep -u "$USER" -x "xcompmgr" >/dev/null 2>&1
 }
 
@@ -189,7 +189,7 @@ ensure_dbus_proxy() {
   fi
   rm -f "$DBUS_PROXY_SOCK" 2>/dev/null || true
   : > "$LOG_DIR/dbusproxy_${DISPLAY_NUM}.log"
-  run_detached "hcu-dbusproxy-${DISPLAY_NUM}" "$LOG_DIR/dbusproxy_${DISPLAY_NUM}.log" \
+  run_detached "jcu-dbusproxy-${DISPLAY_NUM}" "$LOG_DIR/dbusproxy_${DISPLAY_NUM}.log" \
     xdg-dbus-proxy "$DBUS_SESSION_BUS_ADDRESS" "$DBUS_PROXY_SOCK" \
       --filter \
       --talk="org.freedesktop.secrets" \
@@ -228,7 +228,7 @@ start_desktop() {
     fi
 
     : > "$LOG_DIR/xtigervnc_${DISPLAY_NUM}.log"
-    run_detached "hcu-xtigervnc-${DISPLAY_NUM}" "$LOG_DIR/xtigervnc_${DISPLAY_NUM}.log" \
+    run_detached "jcu-xtigervnc-${DISPLAY_NUM}" "$LOG_DIR/xtigervnc_${DISPLAY_NUM}.log" \
       Xtigervnc "$AGENT_DISPLAY" \
         -geometry "$GEOMETRY" \
         -depth "$COLOR_DEPTH" \
@@ -275,7 +275,7 @@ start_desktop() {
     local ob_args=()
     [[ -f "$OPENBOX_RC" ]] && ob_args=(--config-file "$OPENBOX_RC")
     : > "$LOG_DIR/openbox_${DISPLAY_NUM}.log"
-    run_detached "hcu-openbox-${DISPLAY_NUM}" "$LOG_DIR/openbox_${DISPLAY_NUM}.log" \
+    run_detached "jcu-openbox-${DISPLAY_NUM}" "$LOG_DIR/openbox_${DISPLAY_NUM}.log" \
       env -u WAYLAND_DISPLAY \
         DISPLAY="$AGENT_DISPLAY" \
         XDG_SESSION_TYPE=x11 \
@@ -288,7 +288,7 @@ start_desktop() {
   # Lightweight XComposite backing-store so Vulkan multi-window raises composite in 0ms
   if command -v xcompmgr >/dev/null 2>&1 && ! is_xcompmgr_alive; then
     : > "$LOG_DIR/xcompmgr_${DISPLAY_NUM}.log"
-    run_detached "hcu-xcompmgr-${DISPLAY_NUM}" "$LOG_DIR/xcompmgr_${DISPLAY_NUM}.log" \
+    run_detached "jcu-xcompmgr-${DISPLAY_NUM}" "$LOG_DIR/xcompmgr_${DISPLAY_NUM}.log" \
       env DISPLAY="$AGENT_DISPLAY" xcompmgr
     sleep 0.1
   fi
@@ -366,7 +366,7 @@ launch_chrome() {
     desktop_name="Openbox"
   fi
 
-  run_detached "hcu-chrome-${DISPLAY_NUM}" "$LOG_DIR/chrome_agent_${DISPLAY_NUM}.log" \
+  run_detached "jcu-chrome-${DISPLAY_NUM}" "$LOG_DIR/chrome_agent_${DISPLAY_NUM}.log" \
     env -u WAYLAND_DISPLAY \
       DISPLAY="$AGENT_DISPLAY" \
       XDG_SESSION_TYPE=x11 \
@@ -409,7 +409,7 @@ stop_agent_chrome() {
     done
   fi
 
-  rm -f "${RUNTIME_HCU_DIR}/claims__"*.json 2>/dev/null || true
+  rm -f "${RUNTIME_JCU_DIR}/claims__"*.json 2>/dev/null || true
   prepare_chrome_profile
 }
 
@@ -462,7 +462,7 @@ show_status() {
     if is_monitor_alive; then
       echo "  PiP Monitor  : OPEN on $HOST_DISPLAY (read-only live PiP)"
     else
-      echo "  PiP Monitor  : closed (auto-opens when HCU runs)"
+      echo "  PiP Monitor  : closed (auto-opens when JCU runs)"
     fi
     echo "  Windows      :"
     DISPLAY="$AGENT_DISPLAY" wmctrl -l -x 2>/dev/null | sed 's/^/    /' || echo "    (none)"
@@ -475,11 +475,11 @@ open_monitor() {
   local extra_mon_args=("$@")
   start_desktop
   if is_monitor_alive; then
-    DISPLAY="$HOST_DISPLAY" wmctrl -a "Agent 后台实时画面" 2>/dev/null || true
+    DISPLAY="$HOST_DISPLAY" wmctrl -a "JistComputerUse" 2>/dev/null || true
     return 0
   fi
   chmod +x "$SCRIPT_DIR/agent_monitor.py" 2>/dev/null || true
-  run_detached "hcu-monitor-${DISPLAY_NUM}" "$LOG_DIR/monitor_${DISPLAY_NUM}.log" \
+  run_detached "jcu-monitor-${DISPLAY_NUM}" "$LOG_DIR/monitor_${DISPLAY_NUM}.log" \
     env DISPLAY="$HOST_DISPLAY" GDK_BACKEND=x11 \
       /usr/bin/python3 "$SCRIPT_DIR/agent_monitor.py" \
       --agent-display "$AGENT_DISPLAY" \
@@ -522,7 +522,7 @@ open_viewer() {
   if [[ $VIEW_ONLY -eq 1 ]]; then
     viewer_args+=(-ViewOnly=1)
   fi
-  run_detached "hcu-vncviewer-${DISPLAY_NUM}" "$LOG_DIR/vncviewer_${DISPLAY_NUM}.log" \
+  run_detached "jcu-vncviewer-${DISPLAY_NUM}" "$LOG_DIR/vncviewer_${DISPLAY_NUM}.log" \
     xtigervncviewer "${viewer_args[@]}" "127.0.0.1::$VNC_PORT"
   echo "[OK] Opened TigerVNC preview window on $HOST_DISPLAY -> 127.0.0.1:$VNC_PORT (close window anytime; :99 keeps running in background)"
 }
