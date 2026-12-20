@@ -1,0 +1,82 @@
+name: Cross-Platform Matrix CI (Linux · Windows · macOS)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-3-os:
+    name: ${{ matrix.os }} · Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Linux X11 virtual framebuffer & utilities
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xdotool wmctrl xclip x11-utils
+
+      - name: Install JistComputerUse with platform-conditional dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Run pytest unit test suite (Linux Xvfb)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a -s "-screen 0 2560x1600x24" pytest -q
+
+      - name: Run pytest unit test suite (Windows & macOS)
+        if: runner.os != 'Linux'
+        run: pytest -q
+
+      - name: Verify CLI & Multi-Agent Installer dry-run on ${{ runner.os }}
+        run: |
+          jcu --version
+          jcu install --list
+          jcu install --agent all --mode uvx --dry-run
+          jcu desktop status
+
+      - name: Verify live OS Backend Diagnostics & RapidOCR ONNX Screen DOM
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            xvfb-run -a -s "-screen 0 2560x1600x24" python -c '
+          from PIL import Image, ImageDraw
+          from jist_computer_use.mcp_server import collect_environment_diagnostics
+          from jist_computer_use.screen_dom import extract_screen_dom
+          d = collect_environment_diagnostics()
+          assert d["x11"]["connected"] is True, d
+          img = Image.new("RGB", (800, 300), (255, 255, 255))
+          ImageDraw.Draw(img).text((40, 60), "JCU Cross-Platform Smoke Test 2026", fill=(0, 0, 0))
+          snap = extract_screen_dom(pil_img=img)
+          print("Diagnostics OK & RapidOCR extracted elements:", len(snap.elements))
+          '
+          else
+            python -c '
+          from PIL import Image, ImageDraw
+          from jist_computer_use.mcp_server import collect_environment_diagnostics
+          from jist_computer_use.screen_dom import extract_screen_dom
+          d = collect_environment_diagnostics()
+          print("Platform diagnostics:", d["platform"], d["x11"])
+          img = Image.new("RGB", (800, 300), (255, 255, 255))
+          ImageDraw.Draw(img).text((40, 60), "JCU Cross-Platform Smoke Test 2026", fill=(0, 0, 0))
+          snap = extract_screen_dom(pil_img=img)
+          print("RapidOCR ONNX verified on", d["platform"], "elements:", len(snap.elements))
+          '
+          fi

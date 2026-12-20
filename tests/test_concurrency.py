@@ -118,13 +118,17 @@ def test_reentrant_lock_and_cooperative_yield(tmp_path: Path) -> None:
 
 
 def test_window_claims_prune_dead_pids_and_auto_new_window(tmp_path: Path, monkeypatch) -> None:
-    # Claim window 101 by PID 1 (init/systemd - guaranteed alive and != current PID)
-    pin_session_window(101, ":99", pid=1, lock_dir=tmp_path)
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    # Claim window 101 by parent PID (guaranteed alive across Linux, macOS, & Windows and != current PID)
+    other_alive_pid = os.getppid()
+    pin_session_window(101, ":99", pid=other_alive_pid, lock_dir=tmp_path)
     # Claim window 999 by dead PID 99999999 -> must be pruned automatically
     pin_session_window(999, ":99", pid=99999999, lock_dir=tmp_path)
 
     other = get_other_claimed_windows(":99", lock_dir=tmp_path)
-    assert other == {101: 1}
+    assert other == {101: other_alive_pid}
 
     # Verify build_chrome_launch_command adds --new-window when requested
     patched = replace(
@@ -204,12 +208,16 @@ def test_window_claims_prune_dead_pids_and_auto_new_window(tmp_path: Path, monke
 
 
 def test_claim_ttl_expiry_and_single_window_atomic_rotation(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
     from jist_computer_use import concurrency
     from jist_computer_use.concurrency import record_window_activity
     from jist_computer_use.desktop_ops import (
         record_window_profile,
         reap_stale_ephemeral_chrome_windows,
     )
+
+    monkeypatch.setattr(sys, "platform", "linux")
 
     agent_dir = tmp_path / "chrome-agent"
     agent_dir.mkdir(parents=True)
@@ -235,8 +243,8 @@ def test_claim_ttl_expiry_and_single_window_atomic_rotation(tmp_path: Path, monk
     monkeypatch.setenv("DISPLAY", ":99")
 
     now = time.time()
-    # 1) Stale claim (>180s ago) by live PID 1 must expire automatically so window 101 is reusable
-    pin_session_window(101, ":99", pid=1, lock_dir=lock_dir, now=now - 240.0)
+    # 1) Stale claim (>180s ago) by live parent PID must expire automatically so window 101 is reusable
+    pin_session_window(101, ":99", pid=os.getppid(), lock_dir=lock_dir, now=now - 240.0)
     assert get_other_claimed_windows(":99", lock_dir=lock_dir, now=now) == {}
 
     record_window_profile(101, {"directory": "Profile 1", "name": "A学长"}, display=":99")

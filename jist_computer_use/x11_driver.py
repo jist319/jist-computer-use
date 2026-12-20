@@ -1,27 +1,42 @@
-"""X11 XTEST human-trajectory mouse driver, screenshot capture, and coordinate scaling."""
+"""Cross-platform human-trajectory input driver (Linux X11 XTEST, Windows Win32, macOS Quartz)."""
 
 from __future__ import annotations
 
-import fcntl
+import getpass
 import io
 import json
 import os
 import random
 import re
 import subprocess
+import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 import mss
-import Xlib.display
 from mcp.server.mcpserver import Image
 from mcp.types import ImageContent, TextContent
 from PIL import Image as PILImage
-from Xlib import X, XK
-from Xlib.ext import xtest
 
+if sys.platform != "win32":
+    import fcntl
+else:
+    fcntl = None  # type: ignore[assignment]
+
+if sys.platform.startswith("linux"):
+    import Xlib.display
+    from Xlib import X, XK
+    from Xlib.ext import xtest
+else:
+    Xlib = None  # type: ignore[assignment]
+    X = None  # type: ignore[assignment]
+    XK = None  # type: ignore[assignment]
+    xtest = None  # type: ignore[assignment]
+
+from .backends import PhysicalCursorYieldGuard, current_platform, get_native_backend, translate_shortcut_for_os
 from .config import SETTINGS
 from .human_kinematics import (
     HumanTrajectoryController,
@@ -58,37 +73,51 @@ class CoordinateState:
 
 
 COORD_STATE = CoordinateState()
-_DPY: Xlib.display.Display | None = None
+_DPY: Any = None
 _DPY_NAME: str | None = None
 _CONTROLLER_CACHE: dict[tuple[int, float, float, bool], Any] = {}
+_YIELD_GUARD = PhysicalCursorYieldGuard()
 
-_VIRTUAL_DISPLAY_ALIASES = frozenset({"virtual", "agent", "background", "bg", "sandbox"})
-_HOST_DISPLAY_ALIASES = frozenset({"host", "main", "primary", "physical", "user"})
-_DISPLAY_PATTERN = re.compile(r"^:\d+(?:\.\d+)?$")
+_VIRTUAL_DISPLAY_ALIASES = frozenset({"virtual", "agent", "background", "bg", "sandbox", "isolated", "rdp", "vnc"})
+_HOST_DISPLAY_ALIASES = frozenset({"host", "main", "primary", "physical", "user", "console"})
+_DISPLAY_PATTERN = re.compile(r"^(?::\d+(?:\.\d+)?|(?:win32|macos):[a-z0-9_-]+)$")
 
 
 def get_active_display() -> str:
-    """Return the currently targeted X11 DISPLAY string (e.g. ':99' or ':1')."""
+    """Return the currently targeted display/session identifier across Linux, Windows, and macOS."""
+    if sys.platform == "win32":
+        return (os.environ.get("JCU_ACTIVE_DISPLAY") or SETTINGS.default_display or "win32:console").strip()
+    if sys.platform == "darwin":
+        return (os.environ.get("JCU_ACTIVE_DISPLAY") or SETTINGS.default_display or "macos:console").strip()
     return (os.environ.get("DISPLAY") or SETTINGS.default_display or ":1").strip()
 
 
 def resolve_display_target(target: str) -> str:
-    """Resolve friendly display aliases ('virtual', 'host') or explicit ':N' display strings."""
+    """Resolve friendly display aliases ('virtual', 'host') or explicit ':N' / 'win32:rdp' / 'macos:vnc' strings."""
     raw = (target or "").strip()
     low = raw.lower()
     if low in _VIRTUAL_DISPLAY_ALIASES:
+        if sys.platform == "win32":
+            return "win32:rdp"
+        if sys.platform == "darwin":
+            return "macos:vnc"
         return (
             SETTINGS.default_display
             if (SETTINGS.default_display and SETTINGS.default_display != SETTINGS.host_display)
             else ":99"
         )
     if low in _HOST_DISPLAY_ALIASES:
+        if sys.platform == "win32":
+            return "win32:console"
+        if sys.platform == "darwin":
+            return "macos:console"
         return SETTINGS.host_display or ":1"
-    if raw.isdigit():
+    if raw.isdigit() and sys.platform.startswith("linux"):
         return f":{raw}"
     if not _DISPLAY_PATTERN.match(raw):
         raise ValueError(
-            f"Invalid display '{target}'. Use ':99', ':1', 'virtual' (background desktop), or 'host' (main desktop)."
+            f"Invalid display '{target}'. Use 'virtual' (isolated background desktop), 'host' (main desktop), "
+            "or an explicit identifier like ':99', ':1', 'win32:rdp', 'macos:vnc'."
         )
     return raw
 
@@ -112,10 +141,14 @@ def _reset_display_connection() -> None:
 
 
 def ensure_virtual_display_running(display: str | None = None) -> bool:
-    """Ensure the isolated TigerVNC/Openbox background desktop is running (MCP stdio-safe)."""
+    """Ensure the isolated background desktop is running (`:99` TigerVNC, Win32 RDP, or macOS VNC)."""
     target = (display or get_active_display()).strip()
     if not is_virtual_display(target):
         return False
+    if not sys.platform.startswith("linux"):
+        from .isolated_desktop import ensure_isolated_session_running
+
+        return ensure_isolated_session_running(target)
     script_path = SETTINGS.project_root / "scripts" / "agent_desktop.sh"
     if not script_path.is_file():
         return False
@@ -136,10 +169,13 @@ def ensure_virtual_display_running(display: str | None = None) -> bool:
 
 def is_pip_monitor_running(display: str | None = None) -> bool:
     """Fast (<0.03ms) pure-Python check whether `agent_monitor.py` holds its singleton flock."""
+    if not sys.platform.startswith("linux") or fcntl is None:
+        return False
     target = (display or get_active_display()).strip()
     safe_key = "".join(c if (c.isalnum() or c in "_.-") else "_" for c in target)
     xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-    base = Path(xdg) / "jcu" if (xdg and os.path.isdir(xdg)) else Path(f"/tmp/jcu_uid{os.getuid()}")
+    uid_tag = f"uid{os.getuid()}" if hasattr(os, "getuid") else getpass.getuser()
+    base = Path(xdg) / "jcu" if (xdg and os.path.isdir(xdg)) else (Path(tempfile.gettempdir()) / f"jcu_{uid_tag}")
     lock_file = base / f"monitor_{safe_key}.lock"
     if not lock_file.is_file():
         return False
@@ -163,6 +199,8 @@ def is_pip_monitor_running(display: str | None = None) -> bool:
 
 def ensure_virtual_viewer_open(display: str | None = None) -> bool:
     """Auto-open the non-focus-stealing PiP live monitor window on host `:1` if not already open."""
+    if not sys.platform.startswith("linux"):
+        return False
     if not SETTINGS.auto_open_viewer:
         return False
     if "PYTEST_CURRENT_TEST" in os.environ:
@@ -191,8 +229,14 @@ def ensure_virtual_viewer_open(display: str | None = None) -> bool:
         return False
 
 
-def get_display() -> Xlib.display.Display:
-    """Return a persistent X11 Display connection with auto-reconnect, display-switch tracking, and `:99` auto-wake."""
+def get_display() -> Any:
+    """Return a persistent X11 Display on Linux (or native backend handle on Windows/macOS)."""
+    if not sys.platform.startswith("linux"):
+        active = get_active_display()
+        if SETTINGS.auto_start_virtual_display and is_virtual_display(active):
+            ensure_virtual_display_running(active)
+        return get_native_backend()
+
     global _DPY, _DPY_NAME
     display_env = get_active_display()
 
@@ -232,33 +276,46 @@ def get_display() -> Xlib.display.Display:
 
 
 def switch_display_impl(display: str) -> dict[str, Any]:
-    """Dynamically switch the active X11 target display between background ':99' and host ':1'."""
+    """Dynamically switch the active target display between background isolated desktop and host console."""
     prev_display = get_active_display()
     target_display = resolve_display_target(display)
 
-    os.environ["DISPLAY"] = target_display
+    if sys.platform.startswith("linux"):
+        os.environ["DISPLAY"] = target_display
+    else:
+        os.environ["JCU_ACTIVE_DISPLAY"] = target_display
     _reset_display_connection()
     COORD_STATE.has_screenshot = False
+    _YIELD_GUARD.clear()
 
     try:
-        dpy = get_display()
-        s = dpy.screen()
-        sw, sh = int(s.width_in_pixels), int(s.height_in_pixels)
+        if sys.platform.startswith("linux"):
+            dpy = get_display()
+            s = dpy.screen()
+            sw, sh = int(s.width_in_pixels), int(s.height_in_pixels)
+        else:
+            if is_virtual_display(target_display):
+                ensure_virtual_display_running(target_display)
+            sw, sh = screen_size()
         cx, cy = pointer_pos()
     except Exception as exc:
-        os.environ["DISPLAY"] = prev_display
+        if sys.platform.startswith("linux"):
+            os.environ["DISPLAY"] = prev_display
+        else:
+            os.environ["JCU_ACTIVE_DISPLAY"] = prev_display
         _reset_display_connection()
         return {
             "ok": False,
             "action": "switch_display",
             "requested_display": target_display,
             "active_display": prev_display,
-            "error": f"Failed to connect to DISPLAY={target_display}: {exc}",
+            "error": f"Failed to connect to display={target_display}: {exc}",
         }
 
     return {
         "ok": True,
         "action": "switch_display",
+        "platform": current_platform(),
         "previous_display": prev_display,
         "active_display": target_display,
         "mode": "virtual_background" if is_virtual_display(target_display) else "host_physical",
@@ -269,11 +326,15 @@ def switch_display_impl(display: str) -> dict[str, Any]:
 
 
 def screen_size() -> tuple[int, int]:
+    if not sys.platform.startswith("linux"):
+        return get_native_backend().screen_size()
     s = get_display().screen()
     return int(s.width_in_pixels), int(s.height_in_pixels)
 
 
 def pointer_pos() -> tuple[int, int]:
+    if not sys.platform.startswith("linux"):
+        return get_native_backend().pointer_pos()
     qp = get_display().screen().root.query_pointer()
     return int(qp.root_x), int(qp.root_y)
 
@@ -356,6 +417,24 @@ def resolve_xy(
     return resolve_xy_pure(x, y, sw, sh, COORD_STATE, coordinate_space=coordinate_space)
 
 
+def _emit_pointer_motion(dpy: Any, px: int, py: int, *, sync: bool = False) -> None:
+    if sys.platform.startswith("linux"):
+        xtest.fake_input(dpy, X.MotionNotify, x=px, y=py)
+        if sync:
+            dpy.sync()
+        else:
+            dpy.flush()
+    else:
+        dpy.move_pointer_abs(px, py)
+        if not is_virtual_display():
+            _YIELD_GUARD.record_expected(px, py)
+
+
+def _sync_driver(dpy: Any) -> None:
+    if sys.platform.startswith("linux") and hasattr(dpy, "sync"):
+        dpy.sync()
+
+
 def _play_trajectory_segment(
     dpy: Any,
     start_xy: tuple[int, int],
@@ -382,10 +461,13 @@ def _play_trajectory_segment(
     t_start = time.perf_counter()
     cum_t = 0.0
     last_px, last_py = start_xy
+    use_host_yield = (not sys.platform.startswith("linux")) and (not is_virtual_display())
 
     for i in range(1, len(xy)):
         if (i & 7) == 0:
             check_failsafe()
+            if use_host_yield:
+                _YIELD_GUARD.check_and_yield_if_human_moved(pointer_pos())
         step_dt = float(dt[i]) / sampled_speed if dt[i] > 0 else 0.0
         cum_t += step_dt
         rem = (t_start + cum_t) - time.perf_counter()
@@ -395,8 +477,7 @@ def _play_trajectory_segment(
         px = max(3, min(sw - 3, int(round(float(xy[i, 0])))))
         py = max(3, min(sh - 3, int(round(float(xy[i, 1])))))
         if px != last_px or py != last_py:
-            xtest.fake_input(dpy, X.MotionNotify, x=px, y=py)
-            dpy.flush()
+            _emit_pointer_motion(dpy, px, py)
             last_px, last_py = px, py
     return last_px, last_py
 
@@ -421,8 +502,7 @@ def xlib_glide(
 
     t0 = time.perf_counter()
     if dist <= 2.5:
-        xtest.fake_input(dpy, X.MotionNotify, x=tx, y=ty)
-        dpy.sync()
+        _emit_pointer_motion(dpy, tx, ty, sync=True)
         return {
             "from": {"x": sx, "y": sy},
             "to": {"x": tx, "y": ty},
@@ -452,7 +532,7 @@ def xlib_glide(
             jitter_amplitude=jitter_amplitude,
             straight=False,
         )
-        dpy.flush()
+        _sync_driver(dpy)
         check_failsafe()
         time.sleep(overshoot["correction_pause_s"])
         # Smooth 7-step corrective pull-back onto final target
@@ -465,8 +545,7 @@ def xlib_glide(
             cx = max(3, min(sw - 3, int(round(ox + (tx - ox) * eased))))
             cy = max(3, min(sh - 3, int(round(oy + (ty - oy) * eased))))
             if cx != last_cx or cy != last_cy:
-                xtest.fake_input(dpy, X.MotionNotify, x=cx, y=cy)
-                dpy.flush()
+                _emit_pointer_motion(dpy, cx, cy)
                 last_cx, last_cy = cx, cy
             time.sleep(corr_step_s)
     else:
@@ -483,7 +562,7 @@ def xlib_glide(
             straight=straight,
         )
 
-    dpy.sync()
+    _sync_driver(dpy)
     fx, fy = pointer_pos()
     res_glide: dict[str, Any] = {
         "from": {"x": sx, "y": sy},
@@ -508,15 +587,16 @@ def xlib_micro_drift() -> bool:
     mx = max(4, min(sw - 4, round((cx + nx) * 0.5)))
     my = max(4, min(sh - 4, round((cy + ny) * 0.5)))
     if mx != cx or my != cy:
-        xtest.fake_input(dpy, X.MotionNotify, x=mx, y=my)
-        dpy.flush()
+        _emit_pointer_motion(dpy, mx, my)
         time.sleep(lognormal_delay_s(14.0, sigma=0.20, min_ms=8.0, max_ms=24.0))
-    xtest.fake_input(dpy, X.MotionNotify, x=nx, y=ny)
-    dpy.sync()
+    _emit_pointer_motion(dpy, nx, ny, sync=True)
     return True
 
 
 def xlib_button_click(button: str = "left", clicks: int = 1) -> None:
+    if not sys.platform.startswith("linux"):
+        get_native_backend().button_click(button=button, clicks=clicks)
+        return
     dpy = get_display()
     btn_num = _BUTTON_MAP.get(button, 1)
     clicks = max(1, min(3, int(clicks)))
@@ -531,13 +611,11 @@ def xlib_button_click(button: str = "left", clicks: int = 1) -> None:
 
 
 def xlib_key_chord(chord: str) -> bool:
-    """Emit a single key or modifier+key chord via XTEST with staggered human finger timings.
-
-    Example (`ctrl+v`):
-      Control_L down -> 20..80ms -> v down -> 25..95ms -> v up -> 10..65ms -> Control_L up.
-    Returns False if `chord` cannot be mapped directly to X11 keycodes (caller may fallback).
-    """
-    parsed = parse_key_chord(chord)
+    """Emit a single key or modifier+key chord with staggered human finger timings across Linux/Win/macOS."""
+    eff_chord = translate_shortcut_for_os(chord)
+    if not sys.platform.startswith("linux"):
+        return bool(get_native_backend().key_chord(eff_chord))
+    parsed = parse_key_chord(eff_chord)
     if parsed is None:
         return False
 
@@ -594,7 +672,9 @@ def xlib_key_chord(chord: str) -> bool:
 
 
 def xlib_type_ascii_char(ch: str) -> bool:
-    """Emit a single printable ASCII character (`0x20..0x7E`) via XTEST with accurate Shift & human dwell."""
+    """Emit a single printable ASCII character (`0x20..0x7E`) with accurate Shift & human dwell."""
+    if not sys.platform.startswith("linux"):
+        return bool(get_native_backend().type_ascii_char(ch))
     if len(ch) != 1:
         return False
     code = ord(ch)
@@ -652,8 +732,11 @@ def xlib_drag(
     xlib_glide(sx, sy, speed_factor=speed_factor, jitter_amplitude=jitter_amplitude)
     time.sleep(aim_settle_delay_s())
     dpy = get_display()
-    xtest.fake_input(dpy, X.ButtonPress, 1)
-    dpy.sync()
+    if sys.platform.startswith("linux"):
+        xtest.fake_input(dpy, X.ButtonPress, 1)
+        dpy.sync()
+    else:
+        dpy.mouse_button("left", True)
     time.sleep(lognormal_delay_s(62.0, sigma=0.26, min_ms=36.0, max_ms=115.0))
     try:
         xlib_glide(
@@ -665,8 +748,11 @@ def xlib_drag(
         )
         time.sleep(lognormal_delay_s(58.0, sigma=0.28, min_ms=32.0, max_ms=110.0))
     finally:
-        xtest.fake_input(dpy, X.ButtonRelease, 1)
-        dpy.sync()
+        if sys.platform.startswith("linux"):
+            xtest.fake_input(dpy, X.ButtonRelease, 1)
+            dpy.sync()
+        else:
+            dpy.mouse_button("left", False)
     return {
         "ok": True,
         "action": "drag",
@@ -696,11 +782,14 @@ def xlib_scroll(
         k = stroke["notches"]
         delays = stroke["inter_notch_delays_s"]
         for i in range(k):
-            xtest.fake_input(dpy, X.ButtonPress, btn)
-            dpy.flush()
-            time.sleep(lognormal_delay_s(11.0, sigma=0.20, min_ms=6.0, max_ms=22.0))
-            xtest.fake_input(dpy, X.ButtonRelease, btn)
-            dpy.sync()
+            if sys.platform.startswith("linux"):
+                xtest.fake_input(dpy, X.ButtonPress, btn)
+                dpy.flush()
+                time.sleep(lognormal_delay_s(11.0, sigma=0.20, min_ms=6.0, max_ms=22.0))
+                xtest.fake_input(dpy, X.ButtonRelease, btn)
+                dpy.sync()
+            else:
+                dpy.scroll_notch(direction)
             if i < len(delays):
                 time.sleep(delays[i])
         if stroke["post_stroke_pause_s"] > 0:
@@ -716,17 +805,25 @@ def xlib_scroll(
     }
 
 
+def grab_desktop_pil() -> PILImage.Image:
+    """Capture the active desktop across Linux X11, Windows DXGI/GDI, and macOS CoreGraphics."""
+    get_display()
+    mss_kwargs: dict[str, Any] = (
+        {"display": get_active_display()} if sys.platform.startswith("linux") else {}
+    )
+    with mss.mss(**mss_kwargs) as sct:
+        mon = sct.monitors[0]
+        raw = sct.grab(mon)
+        return PILImage.frombytes("RGB", raw.size, raw.rgb)
+
+
 def capture_raw_jpeg_bytes(
     max_width: int = 1280,
     max_height: int = 800,
     quality: int = 65,
 ) -> bytes:
     """Capture a desktop JPEG without mutating COORD_STATE (used for diagnostic error snapshots)."""
-    get_display()
-    with mss.MSS(display=get_active_display()) as sct:
-        mon = sct.monitors[0]
-        raw = sct.grab(mon)
-        pil_img = PILImage.frombytes("RGB", raw.size, raw.rgb)
+    pil_img = grab_desktop_pil()
 
     orig_w, orig_h = pil_img.size
     scale = min(1.0, max_width / orig_w, max_height / orig_h)
@@ -759,11 +856,7 @@ def capture_screen(
     mw = max(320, int(mw))
     mh = max(240, int(mh))
 
-    get_display()
-    with mss.MSS(display=get_active_display()) as sct:
-        mon = sct.monitors[0]
-        raw = sct.grab(mon)
-        pil_img = PILImage.frombytes("RGB", raw.size, raw.rgb)
+    pil_img = grab_desktop_pil()
 
     orig_w, orig_h = pil_img.size
     scale = min(1.0, mw / orig_w, mh / orig_h)

@@ -1,3 +1,3 @@
-"""JistComputerUse (`jist-computer-use`) — Stealth human-trajectory Linux X11 Computer Use MCP server."""
+"""JistComputerUse (`jist-computer-use`) — Cross-platform stealth human-trajectory Computer Use engine for AI Agents."""
 
-__version__ = "2.9.0"
+__version__ = "3.0.0"

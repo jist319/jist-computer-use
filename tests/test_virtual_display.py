@@ -21,6 +21,9 @@ from jist_computer_use.x11_driver import is_virtual_display, resolve_display_tar
 
 
 def test_display_alias_resolution(monkeypatch) -> None:
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "linux")
     patched = replace(x11_driver.SETTINGS, default_display=":99", host_display=":1")
     monkeypatch.setattr(x11_driver, "SETTINGS", patched)
 
@@ -65,6 +68,9 @@ def test_dotenv_display_config_loading(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_build_chrome_launch_command_virtual_vs_host(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "linux")
     profile_dir = tmp_path / "chrome-agent"
     patched = replace(
         desktop_ops.SETTINGS,
@@ -181,8 +187,11 @@ def test_surgical_google_cookie_sync_preserves_other_agent_sites(tmp_path: Path)
 
 def test_chrome_multi_profile_resolution_and_safety_guard(tmp_path: Path, monkeypatch) -> None:
     import json
+    import sys
 
     from jist_computer_use import concurrency
+
+    monkeypatch.setattr(sys, "platform", "linux")
 
     agent_dir = tmp_path / "chrome-agent"
     agent_dir.mkdir(parents=True)
@@ -279,6 +288,7 @@ def test_chrome_multi_profile_resolution_and_safety_guard(tmp_path: Path, monkey
 
 def test_chrome_memory_saver_and_25min_idle_hibernation(tmp_path: Path, monkeypatch) -> None:
     import json
+    import sys
     import time
 
     from jist_computer_use import concurrency
@@ -287,6 +297,11 @@ def test_chrome_memory_saver_and_25min_idle_hibernation(tmp_path: Path, monkeypa
         ensure_chrome_memory_saver_configured,
         hibernate_idle_virtual_chrome,
     )
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    fake_wmctrl = tmp_path / "wmctrl"
+    fake_wmctrl.write_text("", encoding="utf-8")
+    monkeypatch.setattr(desktop_ops.shutil, "which", lambda c: str(fake_wmctrl) if c == "wmctrl" else None)
 
     agent_dir = tmp_path / "chrome-agent"
     (agent_dir / "Default").mkdir(parents=True)

@@ -2,12 +2,68 @@
 
 from __future__ import annotations
 
+import getpass
 import os
+import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-_INITIAL_HOST_DISPLAY = os.environ.get("DISPLAY", "").strip() or ":1"
+
+
+def _default_host_display() -> str:
+    if sys.platform == "win32":
+        return "win32:console"
+    if sys.platform == "darwin":
+        return "macos:console"
+    return os.environ.get("DISPLAY", "").strip() or ":1"
+
+
+def _default_agent_chrome_dir() -> Path:
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        base = Path(local_app) if local_app else (Path.home() / "AppData" / "Local")
+        return base / "Google" / "Chrome-Agent"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Google" / "Chrome-Agent"
+    return Path.home() / ".config" / "google-chrome-agent"
+
+
+def _default_chrome_gpu_flags() -> str:
+    if sys.platform.startswith("linux"):
+        return "--ozone-platform=x11 --use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist"
+    return "--ignore-gpu-blocklist"
+
+
+def _default_user_config_dir() -> Path:
+    if sys.platform == "win32":
+        app_data = os.environ.get("APPDATA", "").strip() or os.environ.get("LOCALAPPDATA", "").strip()
+        base = Path(app_data) if app_data else (Path.home() / "AppData" / "Roaming")
+        return base / "JistComputerUse"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "JistComputerUse"
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg_cfg) if xdg_cfg else (Path.home() / ".config")
+    return base / "jist-computer-use"
+
+
+def _default_log_dir() -> Path:
+    # Keep repo-local `logs/` when running from a writable source checkout; fall back to user cache/log dir for `uvx` installs
+    if (PROJECT_ROOT / "pyproject.toml").is_file() and os.access(PROJECT_ROOT, os.W_OK):
+        return PROJECT_ROOT / "logs"
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        base = Path(local_app) if local_app else Path(tempfile.gettempdir())
+        return base / "JistComputerUse" / "logs"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Logs" / "JistComputerUse"
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(xdg_cache) if xdg_cache else (Path.home() / ".cache")
+    return base / "jist-computer-use" / "logs"
+
+
+_INITIAL_HOST_DISPLAY = _default_host_display()
 
 
 def parse_dotenv_file(env_path: Path) -> dict[str, str]:
@@ -85,17 +141,27 @@ def _env_float(names: str | tuple[str, ...], default: float, minimum: float = 0.
 
 
 def resolve_gemini_api_key(dotenv_path: Path | None = None) -> str:
-    """Resolve GEMINI_API_KEY dynamically from env or .env (supports hot-reload after editing .env)."""
+    """Resolve GEMINI_API_KEY dynamically from env or .env (supports hot-reload across repo, cwd, & user config)."""
     key_names = ("GEMINI_API_KEY", "JCU_GEMINI_API_KEY", "HCU_GEMINI_API_KEY", "GOOGLE_API_KEY")
     for env_key in key_names:
         val = os.environ.get(env_key, "").strip()
         if val:
             return val
-    disk_vals = parse_dotenv_file(dotenv_path or (PROJECT_ROOT / ".env"))
-    for env_key in key_names:
-        val = disk_vals.get(env_key, "").strip()
-        if val:
-            return val
+    candidates = (
+        [dotenv_path]
+        if dotenv_path is not None
+        else [
+            PROJECT_ROOT / ".env",
+            Path.cwd() / ".env",
+            _default_user_config_dir() / ".env",
+        ]
+    )
+    for path in candidates:
+        disk_vals = parse_dotenv_file(path)
+        for env_key in key_names:
+            val = disk_vals.get(env_key, "").strip()
+            if val:
+                return val
     return ""
 
 
@@ -130,10 +196,8 @@ class Settings:
     host_display: str = _INITIAL_HOST_DISPLAY
     auto_start_virtual_display: bool = True
     auto_open_viewer: bool = True
-    virtual_chrome_user_data_dir: Path = Path.home() / ".config" / "google-chrome-agent"
-    virtual_chrome_gpu_flags: str = (
-        "--ozone-platform=x11 --use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist"
-    )
+    virtual_chrome_user_data_dir: Path = _default_agent_chrome_dir()
+    virtual_chrome_gpu_flags: str = _default_chrome_gpu_flags()
     display_lock_timeout_sec: float = 120.0
     window_claim_ttl_sec: float = 180.0
     single_window_per_profile: bool = True
@@ -175,25 +239,27 @@ class Settings:
 
 
 def load_settings(dotenv_path: Path | None = None) -> Settings:
-    _load_dotenv_if_present(dotenv_path or (PROJECT_ROOT / ".env"))
+    if dotenv_path is not None:
+        _load_dotenv_if_present(dotenv_path)
+    else:
+        for candidate in (PROJECT_ROOT / ".env", Path.cwd() / ".env", _default_user_config_dir() / ".env"):
+            _load_dotenv_if_present(candidate)
 
     raw_log_dir = _env_str("JCU_LOG_DIR")
-    log_dir = Path(raw_log_dir).expanduser().resolve() if raw_log_dir else (PROJECT_ROOT / "logs")
+    log_dir = Path(raw_log_dir).expanduser().resolve() if raw_log_dir else _default_log_dir()
 
     default_display = _env_str("JCU_DISPLAY")
     host_display = _env_str("JCU_HOST_DISPLAY") or _INITIAL_HOST_DISPLAY
-    if default_display:
+    if default_display and sys.platform.startswith("linux") and default_display.startswith(":"):
         os.environ["DISPLAY"] = default_display
 
     raw_chrome_dir = _env_str("JCU_CHROME_USER_DATA_DIR")
     chrome_user_data_dir = (
         Path(raw_chrome_dir).expanduser().resolve()
         if raw_chrome_dir
-        else (Path.home() / ".config" / "google-chrome-agent")
+        else _default_agent_chrome_dir()
     )
-    default_gpu_flags = (
-        "--ozone-platform=x11 --use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist"
-    )
+    default_gpu_flags = _default_chrome_gpu_flags()
     chrome_gpu_flags = _env_str("JCU_CHROME_GPU_FLAGS", default_gpu_flags)
 
     raw_lock_dir = _env_str("JCU_LOCK_DIR")

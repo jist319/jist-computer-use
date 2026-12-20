@@ -67,16 +67,25 @@ def main() -> int:
             ok = False
             print(f"[FAIL] Local Screen DOM: RapidOCR failed -> {exc}")
 
-    # Check required system binaries
-    required_bins = ("xdotool", "wmctrl", "xclip")
-    optional_bins = ("xprop", "google-chrome", "Xtigervnc", "openbox", "xtigervncviewer")
+    # Check OS-specific desktop binaries
+    plat = diag.get("platform", "linux")
+    if plat == "linux":
+        required_bins: tuple[str, ...] = ("xdotool", "wmctrl", "xclip")
+        optional_bins: tuple[str, ...] = ("xprop", "google-chrome", "Xtigervnc", "openbox", "xtigervncviewer")
+    elif plat == "macos":
+        required_bins = ("osascript", "pbcopy", "pbpaste")
+        optional_bins = ("google-chrome", "open")
+    else:
+        required_bins = ("powershell",)
+        optional_bins = ("google-chrome", "mstsc", "qwinsta", "cmdkey")
+
     for b in required_bins:
         p = diag["binaries"].get(b)
         if p:
             print(f"[OK] Binary {b:<10}: {p}")
         else:
             ok = False
-            print(f"[FAIL] Binary {b:<8}: MISSING (install via: sudo apt install -y {b})")
+            print(f"[FAIL] Binary {b:<8}: MISSING")
 
     for b in optional_bins:
         p = diag["binaries"].get(b)

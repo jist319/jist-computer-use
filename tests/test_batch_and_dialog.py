@@ -38,6 +38,9 @@ def test_is_file_picker_window_excludes_maximized_browser_tab() -> None:
 
 
 def test_select_file_dialog_aborts_ctrl_l_when_no_dialog_opened(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "linux")
     dummy_video = tmp_path / "demo.mp4"
     dummy_video.write_bytes(b"fake-mp4")
 

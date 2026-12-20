@@ -5,5 +5,7 @@ mss>=10.0.0
 numpy>=1.26.0
 onnxruntime>=1.18.0
 pillow>=10.0.0
-python-xlib>=0.33
 rapidocr-onnxruntime>=1.4.0
+python-xlib>=0.33; sys_platform == 'linux'
+pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'
+pyobjc-framework-ApplicationServices>=10.0; sys_platform == 'darwin'

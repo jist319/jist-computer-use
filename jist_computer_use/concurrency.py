@@ -14,17 +14,29 @@ active window focus:
 
 from __future__ import annotations
 
-import fcntl
+import getpass
 import json
 import os
 import random
 import re
+import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+if sys.platform == "win32":
+    import ctypes
+    import msvcrt
+
+    fcntl = None  # type: ignore[assignment]
+else:
+    import fcntl
+
+    msvcrt = None  # type: ignore[assignment]
 
 from .config import SETTINGS
 from .logger import TELEMETRY
@@ -47,19 +59,30 @@ def _sanitize_display_key(display: str) -> str:
 
 
 def get_lock_dir(override_dir: Path | None = None) -> Path:
-    """Return user-private lock & window-claim directory (0700)."""
+    """Return user-private lock & window-claim directory across Linux, macOS, and Windows."""
     base = override_dir or SETTINGS.lock_dir
     if base is None:
-        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-        if xdg_runtime and os.path.isdir(xdg_runtime):
-            base = Path(xdg_runtime) / "jcu"
+        if sys.platform == "win32":
+            local_app = os.environ.get("LOCALAPPDATA", "").strip()
+            root = Path(local_app) if local_app else Path(tempfile.gettempdir())
+            base = root / "JistComputerUse" / "locks"
+        elif sys.platform == "darwin":
+            base = Path(tempfile.gettempdir()) / f"jcu_uid{os.getuid()}"
         else:
-            base = Path(f"/tmp/jcu_uid{os.getuid()}")
+            xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+            if xdg_runtime and os.path.isdir(xdg_runtime):
+                base = Path(xdg_runtime) / "jcu"
+            elif hasattr(os, "getuid"):
+                base = Path(tempfile.gettempdir()) / f"jcu_uid{os.getuid()}"
+            else:
+                safe_user = re.sub(r"[^A-Za-z0-9_.-]+", "_", getpass.getuser() or "user")
+                base = Path(tempfile.gettempdir()) / f"jcu_{safe_user}"
     base.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(base, 0o700)
-    except OSError:
-        pass
+    if sys.platform != "win32":
+        try:
+            os.chmod(base, 0o700)
+        except OSError:
+            pass
     return base
 
 
@@ -78,6 +101,22 @@ def _activity_file_path(display: str, lock_dir: Path | None = None) -> Path:
 def is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if sys.platform == "win32":
+        # Avoid os.kill(pid, 0) on Windows (can dispatch CTRL_C_EVENT); query Win32 kernel handle safely
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            err = ctypes.get_last_error() or kernel32.GetLastError()
+            return err == 5  # ERROR_ACCESS_DENIED => process exists under another privilege
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return int(exit_code.value) == STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -89,21 +128,54 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
+def _try_lock_fd_nonblocking(fd: int) -> None:
+    """Acquire an exclusive non-blocking OS file lock on `fd` (raises BlockingIOError/OSError if busy)."""
+    if sys.platform == "win32":
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"1")
+            os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[union-attr]
+        except OSError as exc:
+            raise BlockingIOError(str(exc)) from exc
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # type: ignore[union-attr]
+
+
+def _unlock_fd(fd: int) -> None:
+    """Release an OS file lock acquired by `_try_lock_fd_nonblocking`."""
+    if sys.platform == "win32":
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[union-attr]
+        except OSError:
+            pass
+    else:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)  # type: ignore[union-attr]
+        except OSError:
+            pass
+
+
 def _acquire_os_flock(lock_path: Path, timeout_sec: float) -> tuple[int, int]:
-    """Open `lock_path` and acquire an exclusive `flock` up to `timeout_sec`, returning `(fd, wait_ms)`."""
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    """Open `lock_path` and acquire an exclusive OS lock up to `timeout_sec`, returning `(fd, wait_ms)`."""
+    flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd = os.open(str(lock_path), flags, 0o600)
     t0 = time.monotonic()
     deadline = t0 + max(0.05, float(timeout_sec))
     try:
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _try_lock_fd_nonblocking(fd)
                 wait_ms = round((time.monotonic() - t0) * 1000)
                 return fd, wait_ms
             except BlockingIOError:
                 if time.monotonic() >= deadline:
                     raise DisplayLockTimeoutError(
-                        f"Timed out after {timeout_sec:.1f}s waiting for X11 display lock ({lock_path})."
+                        f"Timed out after {timeout_sec:.1f}s waiting for display lock ({lock_path})."
                     )
                 time.sleep(random.uniform(0.022, 0.045))
     except BaseException:
@@ -155,10 +227,7 @@ def display_lock(
                 else:
                     fd_to_close = cur["fd"]
                     _HELD_LOCKS.pop(d_key, None)
-                    try:
-                        fcntl.flock(fd_to_close, fcntl.LOCK_UN)
-                    except OSError:
-                        pass
+                    _unlock_fd(fd_to_close)
                     try:
                         os.close(fd_to_close)
                     except OSError:
@@ -191,10 +260,7 @@ def yield_display_lock(
             saved_depth = cur["depth"]
             fd_to_close = cur["fd"]
             _HELD_LOCKS.pop(d_key, None)
-            try:
-                fcntl.flock(fd_to_close, fcntl.LOCK_UN)
-            except OSError:
-                pass
+            _unlock_fd(fd_to_close)
             try:
                 os.close(fd_to_close)
             except OSError:
@@ -234,8 +300,11 @@ def try_nonblocking_display_lock(
             yield False
             return
         try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            flags = os.O_CREAT | os.O_RDWR
+            if hasattr(os, "O_BINARY"):
+                flags |= os.O_BINARY
+            fd = os.open(str(lock_path), flags, 0o600)
+            _try_lock_fd_nonblocking(fd)
             _HELD_LOCKS[d_key] = {"fd": fd, "depth": 1}
             acquired = True
         except (BlockingIOError, OSError):
@@ -257,10 +326,7 @@ def try_nonblocking_display_lock(
             cur = _HELD_LOCKS.pop(d_key, None)
             fd_to_close = cur["fd"] if cur is not None else fd
             if fd_to_close >= 0:
-                try:
-                    fcntl.flock(fd_to_close, fcntl.LOCK_UN)
-                except OSError:
-                    pass
+                _unlock_fd(fd_to_close)
                 try:
                     os.close(fd_to_close)
                 except OSError:

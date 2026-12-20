@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
-"""Entrypoint for the JistComputerUse (`jist-computer-use`) MCP server (stdio transport).
+"""Entrypoint for JistComputerUse (`jist-computer-use` / `jcu`).
 
-Usage:
-  .venv/bin/python server.py            # Start MCP server over stdio (used by Antigravity)
-  .venv/bin/python server.py --doctor   # Run local X11 & dependency self-check
+Supports:
+  python server.py              # Start MCP server over stdio (default for MCP clients)
+  python server.py --doctor     # Run cross-platform JSON diagnostics
+  jcu install --agent all       # Configure MCP + Skills across all AI Agents
+  jcu serve --port 8765         # Start HTTP OpenAPI + Streamable MCP + Web PiP server
+  jcu map / click / flow / ...  # Direct CLI subcommands for terminal agents
 """
 
 from __future__ import annotations
 
-import json
 import sys
 
-from jist_computer_use.mcp_server import collect_environment_diagnostics, run_stdio_server
+from jist_computer_use.cli import main as cli_main
 
 
 def main() -> None:
-    if "--doctor" in sys.argv:
-        diag = collect_environment_diagnostics()
-        print(json.dumps(diag, ensure_ascii=False, indent=2))
-        sys.exit(0 if diag["x11"].get("connected") else 1)
-
-    run_stdio_server()
+    rc = cli_main()
+    if rc:
+        sys.exit(rc)
 
 
 if __name__ == "__main__":

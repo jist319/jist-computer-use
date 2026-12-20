@@ -8,9 +8,17 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Literal
+
+from .backends import (
+    default_host_chrome_user_data_dir,
+    find_chrome_binary,
+    get_native_backend,
+    translate_shortcut_for_os,
+)
 
 from .concurrency import (
     _sanitize_display_key,
@@ -55,21 +63,27 @@ DIALOG_KEYWORDS = (
 
 
 def send_human_key(key: str) -> str:
-    """Send a key or shortcut using staggered XTEST finger timings, with xdotool fallback."""
-    if xlib_key_chord(key):
-        return "xtest_staggered"
-    subprocess.run(
-        ["xdotool", "key", "--clearmodifiers", key],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return "xdotool_fallback"
+    """Send a key or shortcut using staggered native finger timings (XTEST / Win32 / Quartz)."""
+    eff_key = translate_shortcut_for_os(key)
+    if xlib_key_chord(eff_key):
+        return "native_staggered" if not sys.platform.startswith("linux") else "xtest_staggered"
+    if sys.platform.startswith("linux"):
+        subprocess.run(
+            ["xdotool", "key", "--clearmodifiers", eff_key],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return "xdotool_fallback"
+    raise RuntimeError(f"Unsupported key chord '{key}' on platform {sys.platform}")
 
 
 def paste_clipboard_text(text: str) -> None:
-    """Paste UTF-8 text via xclip + humanized staggered Ctrl+V while preserving clipboard."""
+    """Paste UTF-8 text via OS clipboard + humanized staggered Ctrl+V / Cmd+V while preserving clipboard."""
     if not text:
+        return
+    if not sys.platform.startswith("linux"):
+        get_native_backend().paste_text(text)
         return
 
     prev_clip: bytes | None = None
@@ -120,11 +134,11 @@ _CN_NUM_MAP = {
 
 
 def get_chrome_user_data_dir(display: str | None = None) -> Path:
-    """Return the active Chrome `--user-data-dir` for `display` (`:99` agent dir vs `:1` host dir)."""
+    """Return the active Chrome `--user-data-dir` for `display` (isolated agent dir vs host dir)."""
     active_dpy = (display or get_active_display()).strip()
     if is_virtual_display(active_dpy):
         return SETTINGS.virtual_chrome_user_data_dir
-    return Path.home() / ".config" / "google-chrome"
+    return default_host_chrome_user_data_dir()
 
 
 def _profile_sort_key(dir_name: str) -> tuple[int, int, str]:
@@ -343,6 +357,22 @@ def _window_demands_attention(window_id: int) -> bool:
 
 
 def list_windows_data() -> dict[str, Any]:
+    if not sys.platform.startswith("linux"):
+        active_id, windows = get_native_backend().list_windows()
+        active_dpy = get_active_display()
+        live_wids = {int(w["window_id"]) for w in windows}
+        recorded_profiles = get_recorded_window_profiles(active_dpy, live_wids=live_wids)
+        for w in windows:
+            p_meta = recorded_profiles.get(int(w["window_id"]))
+            if p_meta:
+                w["chrome_profile"] = p_meta["directory"]
+                w["chrome_profile_name"] = p_meta["name"]
+        return {
+            "active_window_id": active_id,
+            "windows": windows,
+            "chrome_profiles": list_chrome_profiles(active_dpy),
+        }
+
     if SETTINGS.auto_start_virtual_display and is_virtual_display():
         try:
             get_display()
@@ -405,7 +435,9 @@ def list_windows_data() -> dict[str, Any]:
 
 
 def is_file_picker_window(win: dict[str, Any]) -> bool:
-    """Determine whether an X11 window entry is a GTK / Portal file-chooser dialog."""
+    """Determine whether a window entry is an OS file-chooser dialog (GTK/Portal, Win32 #32770, macOS Panel)."""
+    if str(win.get("win32_class", "")) == "#32770":
+        return True
     title_l = str(win.get("title", "")).lower()
     cls_l = str(win.get("wm_class", "")).lower()
     width = int((win.get("bounds") or {}).get("width", 0))
@@ -443,7 +475,10 @@ def _is_x11_transient_dialog(window_id: int | None) -> bool:
 
 
 def _raise_and_focus_window(target_wid: int) -> None:
-    """Force both EWMH Pager activation (wmctrl -i -a, source=2), X11 stack raise, and Vulkan swapchain present."""
+    """Raise and focus `target_wid` across Linux EWMH/X11, Windows Win32, and macOS Quartz."""
+    if not sys.platform.startswith("linux"):
+        get_native_backend().focus_window(int(target_wid))
+        return
     wmctrl_bin = shutil.which("wmctrl") or os.path.expanduser("~/.local/bin/wmctrl")
     if wmctrl_bin and os.path.exists(wmctrl_bin):
         subprocess.run(
@@ -726,6 +761,43 @@ def select_file_dialog_impl(
     if not os.path.exists(abs_path):
         return {"ok": False, "error": f"File does not exist: {abs_path}"}
 
+    if not sys.platform.startswith("linux"):
+        return get_native_backend().select_file_in_open_dialog(
+            abs_path, wait_for_dialog_ms=wait_for_dialog_ms
+        )
+
+    if not sys.platform.startswith("linux"):
+        backend = get_native_backend()
+        deadline_native = time.monotonic() + max(0.15, min(10.0, wait_for_dialog_ms / 1000.0))
+        confirmed_native = False
+        while time.monotonic() < deadline_native:
+            if sys.platform == "win32":
+                fg_id, wins = backend.list_windows()
+                dlg = next((w for w in wins if backend.is_native_file_dialog(w)), None)
+                if dlg is not None:
+                    d_wid = int(dlg["window_id"])
+                    if fg_id != d_wid:
+                        backend.focus_window(d_wid)
+                    time.sleep(0.12)
+                    backend.key_chord("Return")
+                    time.sleep(0.45)
+                    confirmed_native = True
+                    break
+            elif sys.platform == "darwin" and backend._has_open_panel_or_sheet():
+                time.sleep(0.12)
+                backend.key_chord("Return")
+                time.sleep(0.45)
+                confirmed_native = True
+                break
+            time.sleep(0.12)
+        return {
+            "ok": True,
+            "action": "confirm_save_dialog",
+            "dialog_confirmed": confirmed_native,
+            "dialog_window_id": 1 if confirmed_native else None,
+            "downloaded_files": detect_recent_downloads(t_ref),
+        }
+
     dialog_wid: int | None = None
     deadline = time.monotonic() + max(0.2, min(10.0, wait_for_dialog_ms / 1000.0))
 
@@ -819,6 +891,38 @@ def confirm_save_dialog_impl(
     Safe no-op if Chrome downloaded silently without opening a modal dialog.
     """
     t_ref = since_epoch if since_epoch is not None else (time.time() - 2.0)
+    if not sys.platform.startswith("linux"):
+        backend = get_native_backend()
+        deadline_native = time.monotonic() + max(0.15, min(10.0, wait_for_dialog_ms / 1000.0))
+        confirmed_native = False
+        while time.monotonic() < deadline_native:
+            if sys.platform == "win32":
+                fg_id, wins = backend.list_windows()
+                dlg = next((w for w in wins if backend.is_native_file_dialog(w)), None)
+                if dlg is not None:
+                    d_wid = int(dlg["window_id"])
+                    if fg_id != d_wid:
+                        backend.focus_window(d_wid)
+                    time.sleep(0.12)
+                    backend.key_chord("Return")
+                    time.sleep(0.45)
+                    confirmed_native = True
+                    break
+            elif sys.platform == "darwin" and backend._has_open_panel_or_sheet():
+                time.sleep(0.12)
+                backend.key_chord("Return")
+                time.sleep(0.45)
+                confirmed_native = True
+                break
+            time.sleep(0.12)
+        return {
+            "ok": True,
+            "action": "confirm_save_dialog",
+            "dialog_confirmed": confirmed_native,
+            "dialog_window_id": 1 if confirmed_native else None,
+            "downloaded_files": detect_recent_downloads(t_ref),
+        }
+
     dialog_wid: int | None = None
     deadline = time.monotonic() + max(0.15, min(10.0, wait_for_dialog_ms / 1000.0))
 
@@ -863,16 +967,20 @@ def confirm_save_dialog_impl(
 
 
 def _is_agent_chrome_running(user_data_dir: Path) -> bool:
-    try:
-        proc = subprocess.run(
-            ["pgrep", "-u", str(os.getuid()), "-f", "--", f"--user-data-dir={user_data_dir}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        return proc.returncode == 0
-    except Exception:
-        return False
+    if sys.platform == "win32":
+        return (user_data_dir / "lockfile").exists()
+    if hasattr(os, "getuid") and shutil.which("pgrep"):
+        try:
+            proc = subprocess.run(
+                ["pgrep", "-u", str(os.getuid()), "-f", "--", f"--user-data-dir={user_data_dir}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            return proc.returncode == 0
+        except Exception:
+            pass
+    return (user_data_dir / "SingletonLock").is_symlink() or (user_data_dir / "SingletonLock").exists()
 
 
 def ensure_chrome_memory_saver_configured(user_data_dir: Path | None = None) -> bool:
@@ -982,6 +1090,22 @@ def close_window_impl(
             "window_id": target_wid,
             "closed": False,
             "skipped_reason": "not_ephemeral",
+        }
+
+    if not sys.platform.startswith("linux"):
+        closed_ok = bool(get_native_backend().close_window(int(target_wid)))
+        if wait_ms > 0:
+            time.sleep(min(1.0, max(0.08, wait_ms / 1000.0)))
+        if closed_ok:
+            remove_window_activity(target_wid, active_dpy)
+            if get_pinned_window(active_dpy) == target_wid:
+                pin_session_window(None, active_dpy)
+        return {
+            "ok": True,
+            "action": "close_window",
+            "display": active_dpy,
+            "window_id": target_wid,
+            "closed": closed_ok,
         }
 
     cmd_env = dict(os.environ)
@@ -1174,33 +1298,39 @@ def hibernate_idle_virtual_chrome(
             if has_active_crdownloads():
                 return {"ok": True, "hibernated": False, "skipped_reason": "active_download"}
 
-        cmd_env = dict(os.environ)
-        cmd_env["DISPLAY"] = active_dpy
-        wmctrl_bin = shutil.which("wmctrl") or os.path.expanduser("~/.local/bin/wmctrl")
         closed_windows = 0
-        if wmctrl_bin and os.path.exists(wmctrl_bin):
-            try:
-                raw = subprocess.check_output(
-                    [wmctrl_bin, "-l", "-x"],
-                    env=cmd_env,
-                    text=True,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2.0,
-                )
-                for line in raw.splitlines():
-                    parts = line.split(None, 4)
-                    if len(parts) >= 3 and "google-chrome" in parts[2].lower():
-                        subprocess.run(
-                            [wmctrl_bin, "-i", "-c", parts[0]],
-                            env=cmd_env,
-                            check=False,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=2.0,
-                        )
+        if not sys.platform.startswith("linux"):
+            for w in list_windows_data()["windows"]:
+                if "chrome" in str(w.get("wm_class", "")).lower():
+                    if get_native_backend().close_window(int(w["window_id"])):
                         closed_windows += 1
-            except Exception:
-                pass
+        else:
+            cmd_env = dict(os.environ)
+            cmd_env["DISPLAY"] = active_dpy
+            wmctrl_bin = shutil.which("wmctrl") or os.path.expanduser("~/.local/bin/wmctrl")
+            if wmctrl_bin and os.path.exists(wmctrl_bin):
+                try:
+                    raw = subprocess.check_output(
+                        [wmctrl_bin, "-l", "-x"],
+                        env=cmd_env,
+                        text=True,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2.0,
+                    )
+                    for line in raw.splitlines():
+                        parts = line.split(None, 4)
+                        if len(parts) >= 3 and "google-chrome" in parts[2].lower():
+                            subprocess.run(
+                                [wmctrl_bin, "-i", "-c", parts[0]],
+                                env=cmd_env,
+                                check=False,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=2.0,
+                            )
+                            closed_windows += 1
+                except Exception:
+                    pass
 
         wait_deadline = time.monotonic() + 3.0
         while time.monotonic() < wait_deadline:
@@ -1245,12 +1375,33 @@ def build_chrome_launch_command(
     new_window: bool = False,
     profile_directory: str | None = None,
 ) -> tuple[list[str], dict[str, str]]:
-    """Build display-aware Chrome command & environment (isolates `:99` profile + hardware GPU flags)."""
+    """Build display-aware Chrome command & environment across Linux, Windows, and macOS."""
     active_dpy = (display or get_active_display()).strip()
     env = dict(os.environ)
-    env["DISPLAY"] = active_dpy
     profile_args = [f"--profile-directory={profile_directory}"] if profile_directory else []
     win_args = ["--new-window"] if new_window else []
+
+    if not sys.platform.startswith("linux"):
+        extra_args: list[str] = []
+        if is_virtual_display(active_dpy) or os.environ.get("JCU_ISOLATE_CHROME_PROFILE", "").lower() in ("1", "true"):
+            profile_dir = SETTINGS.virtual_chrome_user_data_dir
+            try:
+                profile_dir.mkdir(parents=True, exist_ok=True)
+                first_run = profile_dir / "First Run"
+                if not first_run.exists():
+                    first_run.write_text("", encoding="utf-8")
+            except OSError:
+                pass
+            extra_args.extend(
+                [
+                    f"--user-data-dir={profile_dir}",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                ]
+            )
+        return [chrome_bin, *extra_args, *profile_args, *win_args, *urls], env
+
+    env["DISPLAY"] = active_dpy
 
     if is_virtual_display(active_dpy):
         env.pop("WAYLAND_DISPLAY", None)
@@ -1519,9 +1670,7 @@ def open_chrome_tabs_impl(
         activate_window_impl(window_id=target_wid)
         time.sleep(0.08)
 
-    chrome_bin = "/opt/google/chrome/chrome"
-    if not os.path.exists(chrome_bin):
-        chrome_bin = shutil.which("google-chrome") or "google-chrome"
+    chrome_bin = find_chrome_binary()
 
     cmd, launch_env = build_chrome_launch_command(
         chrome_bin,
@@ -1530,13 +1679,19 @@ def open_chrome_tabs_impl(
         new_window=effective_new_window,
         profile_directory=profile_dir_name,
     )
-    subprocess.Popen(
-        cmd,
-        env=launch_env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    popen_kwargs: dict[str, Any] = {
+        "env": launch_env,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **popen_kwargs)
 
     if not had_existing_chrome or effective_new_window or (
         resolved_profile is not None and target_wid is None

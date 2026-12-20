@@ -16,6 +16,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ImageContent, TextContent
 
 from . import __version__
+from .backends import current_platform, find_chrome_binary, get_native_backend
 from .batch import execute_batch_steps
 from .concurrency import (
     display_lock,
@@ -44,6 +45,7 @@ from .desktop_ops import (
 from .human_kinematics import aim_settle_delay_s, jitter_target_point
 from .decision_client import DECISION_CLIENT, capture_native_pil
 from .logger import TELEMETRY, read_action_records, summarize_action_records
+from .playbooks import CREATOR_PLATFORMS_MD, UNIVERSAL_RULE_MD
 from .screen_dom import extract_screen_dom, format_screen_map_payload, prewarm_screen_dom
 from .smart_flow import actuate_screen_element, execute_autonomous_goal_loop, execute_smart_flow
 from .x11_driver import (
@@ -70,7 +72,7 @@ from .x11_driver import (
 T = TypeVar("T")
 
 SERVER_INSTRUCTIONS = (
-    f"High-speed Linux X11 desktop automation powered by Local ONNX Screen DOM + Gemini Decision 2 + Native Human Kinematics (v{__version__}). "
+    f"Cross-platform (Linux / Windows / macOS) zero-CDP desktop automation powered by Local ONNX Screen DOM + Gemini Decision 2 + Native Human Kinematics (v{__version__}). "
     "SPEED BEST PRACTICES (CRITICAL — AVOID 35s/STEP LLM ROUND-TRIPS): "
     "1) ONE-CALL MULTI-STEP SEMANTIC PLAYBOOKS (`run_smart_flow`, ~0.6s/step, ZERO IMAGE UPLOAD IN L1): "
     "Instead of playing single-step `get_screen_map -> think -> click_element` ping-pong across 10 LLM turns, "
@@ -108,23 +110,31 @@ mcp = MCPServer(
 
 
 def collect_environment_diagnostics(log_tail_limit: int = 200) -> dict[str, Any]:
-    """Check X11 display, required desktop binaries, JEV configuration, and recent log telemetry."""
-    binaries = {}
-    for cmd in ("xdotool", "wmctrl", "xclip", "xprop", "Xtigervnc", "openbox", "xtigervncviewer"):
-        binaries[cmd] = shutil.which(cmd) or (
-            os.path.expanduser(f"~/.local/bin/{cmd}")
-            if os.path.exists(os.path.expanduser(f"~/.local/bin/{cmd}"))
-            else None
-        )
-    chrome_path = (
-        "/opt/google/chrome/chrome"
-        if os.path.exists("/opt/google/chrome/chrome")
-        else shutil.which("google-chrome")
+    """Check OS display/backend, desktop binaries, permissions, Gemini Decision 2 config, and telemetry."""
+    plat = current_platform()
+    binaries: dict[str, str | None] = {}
+    if plat == "linux":
+        for cmd in ("xdotool", "wmctrl", "xclip", "xprop", "Xtigervnc", "openbox", "xtigervncviewer"):
+            binaries[cmd] = shutil.which(cmd) or (
+                os.path.expanduser(f"~/.local/bin/{cmd}")
+                if os.path.exists(os.path.expanduser(f"~/.local/bin/{cmd}"))
+                else None
+            )
+    elif plat == "macos":
+        for cmd in ("osascript", "pbcopy", "pbpaste", "open"):
+            binaries[cmd] = shutil.which(cmd)
+    elif plat == "windows":
+        for cmd in ("powershell", "mstsc", "qwinsta", "cmdkey"):
+            binaries[cmd] = shutil.which(cmd)
+
+    chrome_bin = find_chrome_binary(plat)
+    binaries["google-chrome"] = (
+        chrome_bin if (os.path.exists(chrome_bin) or shutil.which(chrome_bin)) else None
     )
-    binaries["google-chrome"] = chrome_path
 
     active_dpy = get_active_display()
     x11_info: dict[str, Any] = {
+        "platform": plat,
         "display": active_dpy,
         "mode": "virtual_background" if is_virtual_display(active_dpy) else "host_physical",
         "configured_default_display": SETTINGS.default_display or None,
@@ -143,6 +153,11 @@ def collect_environment_diagnostics(log_tail_limit: int = 200) -> dict[str, Any]
             "chrome_idle_hibernate_sec": SETTINGS.chrome_idle_hibernate_sec,
         },
     }
+    if plat == "macos":
+        try:
+            x11_info["macos_permissions"] = get_native_backend().check_permissions()
+        except Exception:
+            pass
     try:
         sw, sh = screen_size()
         cx, cy = pointer_pos()
@@ -157,7 +172,7 @@ def collect_environment_diagnostics(log_tail_limit: int = 200) -> dict[str, Any]
     except Exception as exc:
         x11_info.update({"connected": False, "error": str(exc)})
 
-    api_key = resolve_gemini_api_key(SETTINGS.project_root / ".env")
+    api_key = resolve_gemini_api_key()
     decision_info = {
         "provider": "google_gemini_decisions",
         "api_key_configured": bool(api_key),
@@ -173,6 +188,7 @@ def collect_environment_diagnostics(log_tail_limit: int = 200) -> dict[str, Any]
     records = read_action_records(SETTINGS.action_log_path, limit=log_tail_limit)
     return {
         "version": __version__,
+        "platform": plat,
         "session_id": TELEMETRY.session_id,
         "x11": x11_info,
         "gemini_decision": decision_info,
@@ -1101,9 +1117,28 @@ def switch_display(display: str = "virtual") -> str:
 
 @mcp.tool()
 def get_diagnostics(log_tail_limit: int = 200) -> str:
-    """Return X11 display status, JEV API key status, binary checks, log paths, and latency breakdown."""
+    """Return cross-platform display/permission status, Gemini Decision 2 status, binary checks, and telemetry."""
     diag = collect_environment_diagnostics(log_tail_limit=max(10, min(2000, log_tail_limit)))
     return json.dumps(diag, ensure_ascii=False, indent=2)
+
+
+@mcp.resource("jcu://playbook/quickstart")
+def resource_quickstart_playbook() -> str:
+    """Universal high-speed zero-CDP batching rules for JistComputerUse across Linux, Windows, and macOS."""
+    return UNIVERSAL_RULE_MD
+
+
+@mcp.resource("jcu://playbook/creator-platforms")
+def resource_creator_platforms_playbook() -> str:
+    """5-platform creator publishing & analytics reference (抖音, 小红书, 快手, B站, 视频号)."""
+    return CREATOR_PLATFORMS_MD
+
+
+@mcp.prompt()
+def jcu_high_speed_playbook(task_goal: str = "") -> str:
+    """Load JistComputerUse high-speed `run_smart_flow` batching rules for any MCP Agent client."""
+    goal_line = f"\nCurrent user task: {task_goal}\n" if task_goal else ""
+    return UNIVERSAL_RULE_MD + "\n" + CREATOR_PLATFORMS_MD + goal_line
 
 
 def _idle_chrome_watchdog_loop(poll_interval_sec: float = 45.0) -> None:

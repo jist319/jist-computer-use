@@ -2,6 +2,12 @@
 
 ## Completed Milestones
 
+### v3.0.0 — Cross-Platform (Linux · Windows · macOS) & Universal All-Agent Engine
+- **Native 3-OS Backends (`jist_computer_use/backends/`)**: Added pure-`ctypes` Win32 `SendInput` backend (`windows_win32.py` with Per-Monitor DPI Awareness V2, Win32 clipboard, and `#32770` safe file dialog control) and macOS Quartz `CGEvent` backend (`macos_quartz.py` with Retina `2x` backing-scale reconciliation, automatic `Ctrl -> Command` shortcut translation, `NSOpenPanel` `Cmd+Shift+G` safe file chooser, and Accessibility/Screen Recording permission diagnostics) alongside Linux X11 `XTEST`.
+- **3-OS Isolated Background Desktops (`isolated_desktop.py`)**: Extended Linux `TigerVNC (:99)` zero-cursor-conflict background execution to Windows Multi-Session Loopback RDP (`scripts/agent_desktop_windows.ps1`) and macOS Secondary-User Screen Sharing VNC (`scripts/agent_desktop_macos.sh`), paired with an HTML5 Canvas Live PiP Monitor & Interactive Takeover UI (`/monitor`).
+- **Universal Multi-Agent Integration (`installer.py`, `cli.py`, `http_server.py`)**: Added `jcu install` auto-configuring 9 major AI Agents (Antigravity, Claude Code, Claude Desktop, OpenAI Codex CLI, Cursor, Windsurf, Gemini CLI, VS Code Copilot, Cline/Roo Code), MCP protocol-embedded `Prompts` & `Resources`, full `jcu` CLI subcommands (`map`, `click`, `flow`, `autopilot`, `windows`, `open-tabs`, `desktop`), and `jcu serve` (`Streamable HTTP MCP` + `OpenAPI 3.1 REST`).
+- **3-OS GitHub Actions Matrix CI**: Automated verification across `ubuntu-latest`, `windows-latest`, and `macos-latest`.
+
 ### v2.5.1 — Horizontal Nav/Menu Auto-Splitting, Card Offsets & Zero-Cold-Start ONNX Prewarm
 - Added `expand_compound_horizontal_items` in `screen_dom.py` to automatically split compact `|`-separated nav bars (e.g. `new | past | ask | show | jobs`), merged Chrome tabs (`TabA×|TabB`), and desktop/Google Docs menu bars (`文件 / 编辑 / 查看 / 插入 / 格式 / 工具...`) into individually clickable `[#ID]` sub-boxes.
 - Added `offset_x` / `offset_y` to `click_element` (and `run_smart_flow` / `run_batch`) for one-shot clicking of thumbnail/icon cards positioned adjacent to their text captions, plus non-blocking background ONNX `RapidOCR` pre-warming on MCP server startup.
