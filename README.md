@@ -9,6 +9,14 @@
   <em>Stealth Human-Trajectory Desktop Autopilot for AI Agents (MCP · Linux X11)</em>
 </p>
 
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
+  <img src="https://img.shields.io/badge/Platform-Linux%20X11-FCC624?logo=linux&logoColor=black" alt="Platform: Linux X11" />
+  <img src="https://img.shields.io/badge/MCP-22%20Tools-6B46C1" alt="MCP: 22 Tools" />
+  <img src="https://img.shields.io/badge/Vision-RapidOCR%20%2B%20Gemini%20Decision%202-0F9D58" alt="Vision: RapidOCR + Gemini Decision 2" />
+</p>
+
 ---
 
 **JistComputerUse**（简称 **JCU**，MCP Server ID：`jist-computer-use`）是面向 **Debian / Linux X11** 桌面的高速隐形 **Model Context Protocol (MCP) Server**，专为 **Google Antigravity** 等多并发 AI Agent 工作流打造。它将 **`:99` 隔离后台桌面（含 60 FPS 画中画实时监控与一键接管）**、**本地 ONNX `RapidOCR` 结构化屏幕 DOM**、**Google `gemini-decision-2` L1/L2 毫秒级零输出 Token 视觉小脑** 与 **`HumanMoveMouse` 真人物理鼠标轨迹** 合为一炉——既能零打扰后台全速跑通多平台发布与数据采集，又彻底杜绝 CDP / WebDriver 注入痕迹。
@@ -36,6 +44,7 @@
 JistComputerUse/
 ├── assets/                     # JistComputerUse 品牌视觉资产（banner.jpg / logo.jpg / icon.svg / icon.png）
 ├── AGENTS.md                   # Antigravity 工作区级工程规范
+├── LICENSE                     # MIT 开源许可证
 ├── ROADMAP.md                  # 版本演进路线图
 ├── README.md                   # 项目说明文档
 ├── pyproject.toml              # 包定义与双 CLI 入口（jist-computer-use / jcu）
@@ -155,3 +164,9 @@ JCU_AUTO_OPEN_VIEWER=true
 | `type_text` / `press_key` | 防中文输入法干扰的 UTF-8 剪贴板输入与错峰修饰键和弦快捷键 |
 | `list_windows` / `activate_window` | 列出当前 X11 桌面所有窗口（含 Chrome Profile 映射）或按 `window_id` / `title` 激活焦点 |
 | `get_cursor_position` / `get_diagnostics` | 读取实时光标坐标及 X11、依赖二进制、API Key、会话耗时拆解遥测 |
+
+---
+
+## 开源许可（License）
+
+本项目基于 [MIT License](LICENSE) 开源。
