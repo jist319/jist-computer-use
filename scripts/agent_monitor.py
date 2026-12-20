@@ -21,18 +21,53 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import time
 from collections import deque
 from pathlib import Path
 
 import cairo
-import gi
+
+
+def _preinit_x11_display_and_wmclass_env() -> None:
+    """Configure DISPLAY & GDK_BACKEND=x11 BEFORE `from gi.repository import Gtk` triggers `gtk_init()`."""
+    cli_host_dpy = ""
+    argv = sys.argv[1:]
+    for idx, tok in enumerate(argv):
+        if tok == "--host-display" and idx + 1 < len(argv):
+            cli_host_dpy = argv[idx + 1].strip()
+            break
+        if tok.startswith("--host-display="):
+            cli_host_dpy = tok.split("=", 1)[1].strip()
+            break
+    if cli_host_dpy:
+        os.environ["DISPLAY"] = cli_host_dpy
+    elif not os.environ.get("DISPLAY"):
+        os.environ["DISPLAY"] = os.environ.get(
+            "JCU_HOST_DISPLAY", os.environ.get("HCU_HOST_DISPLAY", ":1")
+        )
+    os.environ["GDK_BACKEND"] = "x11"
+
+
+_preinit_x11_display_and_wmclass_env()
+
+import gi  # noqa: E402
+from gi.repository import GLib  # noqa: E402
+
+# Must run BEFORE importing Gtk/Gdk so gtk_init() sets WM_CLASS on BOTH WM_CLIENT_LEADER and Gtk.Window
+GLib.set_prgname("jist-computer-use")
+GLib.set_application_name("JistComputerUse")
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("Pango", "1.0")
 gi.require_version("PangoCairo", "1.0")
-from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gtk, Pango, PangoCairo  # noqa: E402
+
+try:
+    Gdk.set_program_class("JistComputerUse")
+except Exception:
+    pass
 
 
 class _XShmSegmentInfo(ctypes.Structure):
@@ -695,6 +730,119 @@ def _touch_takeover_activity(display_name: str, now_ts: float) -> None:
         pass
 
 
+def _set_x11_gtk_app_id(gtk_win: Gtk.Window, app_id: str) -> None:
+    """Set `_GTK_APPLICATION_ID` on the realized X11 window for GNOME Shell 46+/48 exact `.desktop` matching."""
+    gdk_win = gtk_win.get_window()
+    if gdk_win is None or not hasattr(gdk_win, "get_xid"):
+        return
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XInternAtom.restype = ctypes.c_ulong
+        x11.XChangeProperty.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+        ]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        dpy_obj = gdk_win.get_display()
+        dpy_name = (
+            dpy_obj.get_name().encode("utf-8")
+            if dpy_obj is not None
+            else os.environ.get("DISPLAY", ":1").encode("utf-8")
+        )
+        dpy = x11.XOpenDisplay(dpy_name)
+        if not dpy:
+            return
+        try:
+            atom_prop = x11.XInternAtom(dpy, b"_GTK_APPLICATION_ID", 0)
+            atom_utf8 = x11.XInternAtom(dpy, b"UTF8_STRING", 0)
+            raw = app_id.encode("utf-8")
+            x11.XChangeProperty(
+                dpy, int(gdk_win.get_xid()), atom_prop, atom_utf8, 8, 0, raw, len(raw)
+            )
+            x11.XFlush(dpy)
+        finally:
+            x11.XCloseDisplay(dpy)
+    except Exception:
+        pass
+
+
+def _ensure_desktop_entry() -> bool:
+    """Install/sync XDG `.desktop` + `hicolor` brand icons for GNOME Shell Overview/Dock/Alt-Tab.
+
+    Returns True if `.desktop` or icon files were newly created or updated.
+    """
+    changed = False
+    try:
+        proj_root = Path(__file__).resolve().parent.parent
+        icon_png = proj_root / "assets" / "icon.png"
+        icon_svg = proj_root / "assets" / "icon.svg"
+        if not icon_png.is_file():
+            return False
+
+        hicolor_base = Path.home() / ".local" / "share" / "icons" / "hicolor"
+        hicolor_png = hicolor_base / "256x256" / "apps" / "jist-computer-use.png"
+        if (not hicolor_png.is_file()) or (hicolor_png.stat().st_size != icon_png.stat().st_size):
+            hicolor_png.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(icon_png, hicolor_png)
+            changed = True
+
+        if icon_svg.is_file():
+            hicolor_svg = hicolor_base / "scalable" / "apps" / "jist-computer-use.svg"
+            if (not hicolor_svg.is_file()) or (
+                hicolor_svg.stat().st_size != icon_svg.stat().st_size
+            ):
+                hicolor_svg.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(icon_svg, hicolor_svg)
+                changed = True
+
+        desktop_dst = Path.home() / ".local" / "share" / "applications" / "jist-computer-use.desktop"
+        expected_desktop = (
+            "[Desktop Entry]\n"
+            "Version=1.0\n"
+            "Type=Application\n"
+            "Name=JistComputerUse (:99 后台桌面)\n"
+            "GenericName=AI Desktop Autopilot Monitor\n"
+            "Comment=60FPS Picture-in-Picture Live Monitor & Takeover for JistComputerUse (:99)\n"
+            f'Exec="{proj_root / "scripts" / "agent_desktop.sh"}" monitor\n'
+            f"Icon={hicolor_png}\n"
+            "Terminal=false\n"
+            "Categories=Development;Utility;\n"
+            "StartupNotify=false\n"
+            "StartupWMClass=JistComputerUse\n"
+        )
+        current_desktop = (
+            desktop_dst.read_text(encoding="utf-8", errors="replace")
+            if desktop_dst.is_file()
+            else ""
+        )
+        if current_desktop != expected_desktop:
+            desktop_dst.parent.mkdir(parents=True, exist_ok=True)
+            desktop_dst.write_text(expected_desktop, encoding="utf-8")
+            changed = True
+
+        if changed and shutil.which("update-desktop-database"):
+            subprocess.run(
+                ["update-desktop-database", "-q", str(desktop_dst.parent)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+                check=False,
+            )
+    except Exception:
+        pass
+    return changed
+
+
 class AgentPiPMonitor(Gtk.Window):
     def __init__(
         self,
@@ -703,8 +851,10 @@ class AgentPiPMonitor(Gtk.Window):
         height: int = 500,
         keep_above: bool = True,
         initial_takeover: bool = False,
+        rebind_desktop_after_map: bool = False,
     ) -> None:
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self._rebind_desktop_after_map = rebind_desktop_after_map
         self.agent_display_name = agent_display
         self._keep_above = keep_above
         self._takeover_active = False
@@ -738,14 +888,18 @@ class AgentPiPMonitor(Gtk.Window):
         self._scroll_acc_x: float = 0.0
 
         self.set_title(f"JistComputerUse ({agent_display})")
-        try:
-            self.set_wmclass("jist-computer-use", "JistComputerUse")
-        except Exception:
-            pass
-        icon_file = Path(__file__).resolve().parent.parent / "assets" / "icon.png"
+        assets_dir = Path(__file__).resolve().parent.parent / "assets"
+        icon_file = assets_dir / "icon.png"
+        icon_svg = assets_dir / "icon.svg"
         if icon_file.is_file():
             try:
-                self.set_icon_from_file(str(icon_file))
+                Gtk.Window.set_default_icon_from_file(str(icon_file))
+                icons = [
+                    GdkPixbuf.Pixbuf.new_from_file_at_scale(str(icon_file), sz, sz, True)
+                    for sz in (16, 24, 32, 48, 64, 128)
+                ]
+                Gtk.Window.set_default_icon_list(icons)
+                self.set_icon_list(icons)
             except Exception:
                 pass
         self.set_focus_on_map(initial_takeover)
@@ -765,9 +919,10 @@ class AgentPiPMonitor(Gtk.Window):
         title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         title_row.set_valign(Gtk.Align.CENTER)
         title_row.set_margin_start(4)
-        if icon_file.is_file():
+        hbar_icon_src = icon_file if icon_file.is_file() else icon_svg
+        if hbar_icon_src.is_file():
             try:
-                pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(icon_file), 20, 20, True)
+                pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(hbar_icon_src), 22, 22, True)
                 brand_img = Gtk.Image.new_from_pixbuf(pix)
                 brand_img.set_valign(Gtk.Align.CENTER)
                 title_row.pack_start(brand_img, False, False, 0)
@@ -860,6 +1015,7 @@ class AgentPiPMonitor(Gtk.Window):
         self._im.connect("commit", self._on_im_commit)
         self._im.connect("preedit-changed", self._on_im_preedit_changed)
         self._canvas.connect("realize", self._on_canvas_realize)
+        self.connect("realize", self._on_window_realize)
 
         self.connect("destroy", self._on_destroy)
         self.connect("window-state-event", self._on_window_state)
@@ -873,6 +1029,18 @@ class AgentPiPMonitor(Gtk.Window):
 
         if initial_takeover:
             GLib.idle_add(lambda: self._takeover_btn.set_active(True) or False)
+
+    def _on_window_realize(self, _widget: Gtk.Widget) -> None:
+        _set_x11_gtk_app_id(self, "jist-computer-use")
+        if self._rebind_desktop_after_map:
+            # GNOME Shell GFileMonitor debounces new `.desktop` files (~800ms); pulse _GTK_APPLICATION_ID once indexed
+            def _pulse_app_id() -> bool:
+                if self.get_window() is not None:
+                    _set_x11_gtk_app_id(self, "")
+                    _set_x11_gtk_app_id(self, "jist-computer-use")
+                return False
+
+            GLib.timeout_add(1150, _pulse_app_id)
 
     def _on_canvas_realize(self, widget: Gtk.Widget) -> None:
         gdk_win = widget.get_window()
@@ -1672,6 +1840,7 @@ def main() -> int:
 
     os.environ["DISPLAY"] = args.host_display
     os.environ["GDK_BACKEND"] = "x11"
+    desktop_updated = _ensure_desktop_entry()
 
     win = AgentPiPMonitor(
         agent_display=args.agent_display,
@@ -1679,6 +1848,7 @@ def main() -> int:
         height=max(225, args.height),
         keep_above=not args.no_keep_above,
         initial_takeover=args.takeover,
+        rebind_desktop_after_map=desktop_updated,
     )
     win.show_all()
     Gtk.main()

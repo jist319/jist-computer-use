@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import subprocess
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -65,6 +66,44 @@ def main() -> int:
 
     print(f"[OK] Global rule  ({mode_rule}) : {dst_rule} -> {SRC_RULE}")
     print(f"[OK] Global skill ({mode_skill}) : {dst_skill} -> {SRC_SKILL_DIR}")
+
+    icon_png = PROJECT_ROOT / "assets" / "icon.png"
+    icon_svg = PROJECT_ROOT / "assets" / "icon.svg"
+    if icon_png.is_file():
+        hicolor_base = Path.home() / ".local" / "share" / "icons" / "hicolor"
+        hicolor_dst = hicolor_base / "256x256" / "apps" / "jist-computer-use.png"
+        hicolor_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(icon_png, hicolor_dst)
+        if icon_svg.is_file():
+            hicolor_svg = hicolor_base / "scalable" / "apps" / "jist-computer-use.svg"
+            hicolor_svg.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(icon_svg, hicolor_svg)
+        desktop_dst = Path.home() / ".local" / "share" / "applications" / "jist-computer-use.desktop"
+        desktop_dst.parent.mkdir(parents=True, exist_ok=True)
+        desktop_dst.write_text(
+            "[Desktop Entry]\n"
+            "Version=1.0\n"
+            "Type=Application\n"
+            "Name=JistComputerUse (:99 后台桌面)\n"
+            "GenericName=AI Desktop Autopilot Monitor\n"
+            "Comment=60FPS Picture-in-Picture Live Monitor & Takeover for JistComputerUse (:99)\n"
+            f'Exec="{PROJECT_ROOT / "scripts" / "agent_desktop.sh"}" monitor\n'
+            f"Icon={hicolor_dst}\n"
+            "Terminal=false\n"
+            "Categories=Development;Utility;\n"
+            "StartupNotify=false\n"
+            "StartupWMClass=JistComputerUse\n",
+            encoding="utf-8",
+        )
+        if shutil.which("update-desktop-database"):
+            subprocess.run(
+                ["update-desktop-database", "-q", str(desktop_dst.parent)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+        print(f"[OK] Desktop icon (installed) : {desktop_dst} -> {hicolor_dst}")
     return 0
 
 
