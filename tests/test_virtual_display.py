@@ -382,4 +382,24 @@ def test_chrome_memory_saver_and_25min_idle_hibernation(tmp_path: Path, monkeypa
     assert running_state["alive"] is False
 
 
+def test_dotenv_auto_host_display_detection(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    from jist_computer_use import config as cfg_mod
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.delenv("JCU_DISPLAY", raising=False)
+    monkeypatch.delenv("JCU_HOST_DISPLAY", raising=False)
+    monkeypatch.setenv("DISPLAY", ":99")
+    monkeypatch.setattr(cfg_mod, "_detect_live_linux_host_display", lambda exclude_display="": ":0")
+
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("JCU_DISPLAY=:99\nJCU_HOST_DISPLAY=auto\n", encoding="utf-8")
+
+    cfg = load_settings(dotenv_path=dotenv)
+    assert cfg.default_display == ":99"
+    assert cfg.host_display == ":0"
+
+
+
 

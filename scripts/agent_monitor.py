@@ -29,23 +29,114 @@ from pathlib import Path
 import cairo
 
 
+def _x11_socket_exists(dpy: str) -> bool:
+    """Fast pure-stdlib check whether a local X11 Unix socket exists for `:N`."""
+    cleaned = (dpy or "").strip()
+    if not cleaned.startswith(":"):
+        return False
+    num_part = cleaned[1:].split(".", 1)[0]
+    if not num_part.isdigit():
+        return False
+    return os.path.exists(f"/tmp/.X11-unix/X{num_part}")
+
+
+def _read_systemd_user_env() -> dict[str, str]:
+    """Read DISPLAY/XAUTHORITY from `systemctl --user show-environment` when available."""
+    out: dict[str, str] = {}
+    if not shutil.which("systemctl"):
+        return out
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "show-environment"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    if k in ("DISPLAY", "XAUTHORITY"):
+                        out[k] = v.strip()
+    except Exception:
+        pass
+    return out
+
+
+def _resolve_live_host_display(requested: str, agent_display: str) -> str:
+    """Resolve a live local X11 host display (`:0` / `:1` / ...) so stale `:1` configs never break GTK init."""
+    agent_norm = (agent_display or ":99").strip()
+    req = (requested or "").strip()
+    if req and req.lower() != "auto" and req != agent_norm and _x11_socket_exists(req):
+        return req
+
+    candidates: list[str] = []
+    cur_env = os.environ.get("DISPLAY", "").strip()
+    if cur_env and cur_env != agent_norm:
+        candidates.append(cur_env)
+
+    sys_env = _read_systemd_user_env()
+    if not os.environ.get("XAUTHORITY") and sys_env.get("XAUTHORITY"):
+        if os.access(sys_env["XAUTHORITY"], os.R_OK):
+            os.environ["XAUTHORITY"] = sys_env["XAUTHORITY"]
+    sys_dpy = sys_env.get("DISPLAY", "").strip()
+    if sys_dpy and sys_dpy != agent_norm:
+        candidates.append(sys_dpy)
+
+    uid = os.getuid()
+    sock_nums: list[int] = []
+    try:
+        for entry in Path("/tmp/.X11-unix").iterdir():
+            name = entry.name
+            if not (name.startswith("X") and name[1:].isdigit()):
+                continue
+            num = int(name[1:])
+            if num >= 90 or f":{num}" == agent_norm:
+                continue
+            try:
+                if entry.stat().st_uid == uid:
+                    sock_nums.append(num)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    for num in sorted(sock_nums):
+        candidates.append(f":{num}")
+
+    seen: set[str] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if _x11_socket_exists(cand):
+            return cand
+
+    if req and req.lower() != "auto":
+        return req
+    return sys_dpy or cur_env or ":0"
+
+
 def _preinit_x11_display_and_wmclass_env() -> None:
     """Configure DISPLAY & GDK_BACKEND=x11 BEFORE `from gi.repository import Gtk` triggers `gtk_init()`."""
     cli_host_dpy = ""
+    cli_agent_dpy = os.environ.get("JCU_DISPLAY", os.environ.get("HCU_DISPLAY", ":99")).strip()
     argv = sys.argv[1:]
     for idx, tok in enumerate(argv):
         if tok == "--host-display" and idx + 1 < len(argv):
             cli_host_dpy = argv[idx + 1].strip()
-            break
-        if tok.startswith("--host-display="):
+        elif tok.startswith("--host-display="):
             cli_host_dpy = tok.split("=", 1)[1].strip()
-            break
-    if cli_host_dpy:
-        os.environ["DISPLAY"] = cli_host_dpy
-    elif not os.environ.get("DISPLAY"):
-        os.environ["DISPLAY"] = os.environ.get(
-            "JCU_HOST_DISPLAY", os.environ.get("HCU_HOST_DISPLAY", ":1")
-        )
+        elif tok == "--agent-display" and idx + 1 < len(argv):
+            cli_agent_dpy = argv[idx + 1].strip()
+        elif tok.startswith("--agent-display="):
+            cli_agent_dpy = tok.split("=", 1)[1].strip()
+    requested = cli_host_dpy or os.environ.get(
+        "JCU_HOST_DISPLAY", os.environ.get("HCU_HOST_DISPLAY", "auto")
+    )
+    os.environ["DISPLAY"] = _resolve_live_host_display(requested, cli_agent_dpy)
     os.environ["GDK_BACKEND"] = "x11"
 
 
@@ -764,7 +855,7 @@ def _set_x11_gtk_app_id(gtk_win: Gtk.Window, app_id: str) -> None:
         dpy_name = (
             dpy_obj.get_name().encode("utf-8")
             if dpy_obj is not None
-            else os.environ.get("DISPLAY", ":1").encode("utf-8")
+            else os.environ.get("DISPLAY", ":0").encode("utf-8")
         )
         dpy = x11.XOpenDisplay(dpy_name)
         if not dpy:
@@ -1822,7 +1913,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--host-display",
-        default=os.environ.get("JCU_HOST_DISPLAY", os.environ.get("HCU_HOST_DISPLAY", ":1")),
+        default=os.environ.get("JCU_HOST_DISPLAY", os.environ.get("HCU_HOST_DISPLAY", "auto")),
     )
     parser.add_argument("--width", type=int, default=800)
     parser.add_argument("--height", type=int, default=500)
@@ -1845,7 +1936,7 @@ def main() -> int:
     except BlockingIOError:
         return 0
 
-    os.environ["DISPLAY"] = args.host_display
+    os.environ["DISPLAY"] = _resolve_live_host_display(args.host_display, args.agent_display)
     os.environ["GDK_BACKEND"] = "x11"
     desktop_updated = _ensure_desktop_entry()
 

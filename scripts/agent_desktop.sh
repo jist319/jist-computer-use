@@ -30,6 +30,8 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 PYTHON_BIN="$PROJECT_ROOT/.venv/bin/python"
 [[ -x "$PYTHON_BIN" ]] || PYTHON_BIN="python3"
 
+INHERITED_DISPLAY="${DISPLAY:-}"
+
 # Load optional overrides from project .env without clobbering explicit env vars
 if [[ -f "$PROJECT_ROOT/.env" ]]; then
   while IFS='=' read -r raw_k raw_v; do
@@ -44,15 +46,8 @@ if [[ -f "$PROJECT_ROOT/.env" ]]; then
 fi
 
 AGENT_DISPLAY="${JCU_DISPLAY:-${HCU_DISPLAY:-:99}}"
-HOST_DISPLAY="${JCU_HOST_DISPLAY:-${HCU_HOST_DISPLAY:-:1}}"
 GEOMETRY="${JCU_VIRTUAL_GEOMETRY:-${HCU_VIRTUAL_GEOMETRY:-2560x1600}}"
 COLOR_DEPTH="${JCU_VIRTUAL_DEPTH:-${HCU_VIRTUAL_DEPTH:-24}}"
-if [[ -n "${JCU_VIRTUAL_DPI:-${HCU_VIRTUAL_DPI:-}}" ]]; then
-  DPI="${JCU_VIRTUAL_DPI:-$HCU_VIRTUAL_DPI}"
-else
-  HOST_XFT_DPI="$(DISPLAY="$HOST_DISPLAY" xrdb -query 2>/dev/null | awk '/Xft\.dpi:/ {print int($2)}' || true)"
-  DPI="${HOST_XFT_DPI:-120}"
-fi
 CHROME_PROFILE_DIR="${JCU_CHROME_USER_DATA_DIR:-${HCU_CHROME_USER_DATA_DIR:-$HOME/.config/google-chrome-agent}}"
 DEFAULT_GPU_FLAGS="--ozone-platform=x11 --use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist"
 CHROME_GPU_FLAGS="${JCU_CHROME_GPU_FLAGS:-${HCU_CHROME_GPU_FLAGS:-$DEFAULT_GPU_FLAGS}}"
@@ -97,6 +92,92 @@ done
 DISPLAY_NUM="${AGENT_DISPLAY#:}"
 DISPLAY_NUM="${DISPLAY_NUM%%.*}"
 VNC_PORT=$((5900 + DISPLAY_NUM))
+
+is_x11_display_alive() {
+  local dpy="$1"
+  [[ -n "$dpy" && "$dpy" == :* ]] || return 1
+  local dnum="${dpy#:}"
+  dnum="${dnum%%.*}"
+  [[ -S "/tmp/.X11-unix/X${dnum}" ]] || return 1
+  DISPLAY="$dpy" "$PYTHON_BIN" - <<'PY' >/dev/null 2>&1
+import os
+import Xlib.display
+d = Xlib.display.Display(os.environ["DISPLAY"])
+d.screen().root.query_pointer()
+d.close()
+PY
+}
+
+resolve_host_display() {
+  local systemd_env=""
+  if command -v systemctl >/dev/null 2>&1; then
+    systemd_env="$(systemctl --user show-environment 2>/dev/null || true)"
+  fi
+  if [[ -z "${XAUTHORITY:-}" && -n "$systemd_env" ]]; then
+    local sys_xauth
+    sys_xauth="$(printf '%s\n' "$systemd_env" | awk -F= '$1=="XAUTHORITY"{sub(/^XAUTHORITY=/,""); print; exit}')"
+    if [[ -n "$sys_xauth" && -r "$sys_xauth" ]]; then
+      export XAUTHORITY="$sys_xauth"
+    fi
+  fi
+
+  local raw_cfg="${JCU_HOST_DISPLAY:-${HCU_HOST_DISPLAY:-}}"
+  local sys_dpy=""
+  if [[ -n "$systemd_env" ]]; then
+    sys_dpy="$(printf '%s\n' "$systemd_env" | awk -F= '$1=="DISPLAY"{sub(/^DISPLAY=/,""); print; exit}')"
+  fi
+
+  local candidates=()
+  if [[ -n "$raw_cfg" && "${raw_cfg,,}" != "auto" && "$raw_cfg" != "$AGENT_DISPLAY" ]]; then
+    candidates+=("$raw_cfg")
+  fi
+  if [[ -n "${INHERITED_DISPLAY:-}" && "$INHERITED_DISPLAY" != "$AGENT_DISPLAY" ]]; then
+    candidates+=("$INHERITED_DISPLAY")
+  fi
+  if [[ -n "$sys_dpy" && "$sys_dpy" != "$AGENT_DISPLAY" ]]; then
+    candidates+=("$sys_dpy")
+  fi
+
+  local sock dnum cand
+  for sock in /tmp/.X11-unix/X*; do
+    [[ -S "$sock" && -O "$sock" ]] || continue
+    dnum="${sock##*/X}"
+    [[ "$dnum" =~ ^[0-9]+$ ]] || continue
+    (( dnum < 90 )) || continue
+    cand=":${dnum}"
+    [[ "$cand" == "$AGENT_DISPLAY" ]] && continue
+    candidates+=("$cand")
+  done
+
+  local seen=" "
+  for cand in "${candidates[@]}"; do
+    [[ -n "$cand" ]] || continue
+    [[ "$seen" == *" $cand "* ]] && continue
+    seen+="$cand "
+    if is_x11_display_alive "$cand"; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+
+  if [[ -n "$raw_cfg" && "${raw_cfg,,}" != "auto" ]]; then
+    printf '%s\n' "$raw_cfg"
+  elif [[ -n "$sys_dpy" && "$sys_dpy" != "$AGENT_DISPLAY" ]]; then
+    printf '%s\n' "$sys_dpy"
+  elif [[ -n "${INHERITED_DISPLAY:-}" && "$INHERITED_DISPLAY" != "$AGENT_DISPLAY" ]]; then
+    printf '%s\n' "$INHERITED_DISPLAY"
+  else
+    printf ':0\n'
+  fi
+}
+
+HOST_DISPLAY="$(resolve_host_display)"
+if [[ -n "${JCU_VIRTUAL_DPI:-${HCU_VIRTUAL_DPI:-}}" ]]; then
+  DPI="${JCU_VIRTUAL_DPI:-$HCU_VIRTUAL_DPI}"
+else
+  HOST_XFT_DPI="$(DISPLAY="$HOST_DISPLAY" xrdb -query 2>/dev/null | awk '/Xft\.dpi:/ {print int($2)}' || true)"
+  DPI="${HOST_XFT_DPI:-120}"
+fi
 
 if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" ]]; then
   RUNTIME_JCU_DIR="${XDG_RUNTIME_DIR}/jcu"

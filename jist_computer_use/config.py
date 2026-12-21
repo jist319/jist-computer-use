@@ -5,6 +5,7 @@ from __future__ import annotations
 import getpass
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -13,12 +14,86 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
+def _x11_socket_exists(display: str) -> bool:
+    cleaned = (display or "").strip()
+    if not cleaned.startswith(":"):
+        return False
+    num_part = cleaned[1:].split(".", 1)[0]
+    if not num_part.isdigit():
+        return False
+    return os.path.exists(f"/tmp/.X11-unix/X{num_part}")
+
+
+def _detect_live_linux_host_display(exclude_display: str = "") -> str:
+    """Detect the active physical Linux X11 host display (`:0`, `:1`, etc.) dynamically."""
+    excl = (exclude_display or "").strip()
+    if excl.lower() == "auto":
+        excl = ""
+
+    candidates: list[str] = []
+    env_dpy = os.environ.get("DISPLAY", "").strip()
+    if env_dpy and env_dpy != excl:
+        candidates.append(env_dpy)
+
+    if shutil.which("systemctl"):
+        try:
+            proc = subprocess.run(
+                ["systemctl", "--user", "show-environment"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    if line.startswith("DISPLAY="):
+                        sys_dpy = line.split("=", 1)[1].strip()
+                        if sys_dpy and sys_dpy != excl:
+                            candidates.append(sys_dpy)
+                        break
+        except Exception:
+            pass
+
+    if hasattr(os, "getuid"):
+        uid = os.getuid()
+        sock_nums: list[int] = []
+        try:
+            for entry in Path("/tmp/.X11-unix").iterdir():
+                name = entry.name
+                if not (name.startswith("X") and name[1:].isdigit()):
+                    continue
+                num = int(name[1:])
+                if num >= 90 or f":{num}" == excl:
+                    continue
+                try:
+                    if entry.stat().st_uid == uid:
+                        sock_nums.append(num)
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        for num in sorted(sock_nums):
+            candidates.append(f":{num}")
+
+    seen: set[str] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if _x11_socket_exists(cand):
+            return cand
+
+    return env_dpy if (env_dpy and env_dpy != excl) else ":0"
+
+
 def _default_host_display() -> str:
     if sys.platform == "win32":
         return "win32:console"
     if sys.platform == "darwin":
         return "macos:console"
-    return os.environ.get("DISPLAY", "").strip() or ":0"
+    return _detect_live_linux_host_display()
 
 
 def _resolve_smart_default_display(raw_display: str, host_display: str) -> str:
@@ -285,7 +360,15 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
     log_dir = Path(raw_log_dir).expanduser().resolve() if raw_log_dir else _default_log_dir()
 
     raw_default_display = _env_str("JCU_DISPLAY")
-    host_display = _env_str("JCU_HOST_DISPLAY") or _INITIAL_HOST_DISPLAY
+    raw_host_display = _env_str("JCU_HOST_DISPLAY")
+    if not raw_host_display or raw_host_display.lower() == "auto":
+        host_display = (
+            _detect_live_linux_host_display(exclude_display=raw_default_display)
+            if sys.platform.startswith("linux")
+            else _INITIAL_HOST_DISPLAY
+        )
+    else:
+        host_display = raw_host_display
     default_display = _resolve_smart_default_display(raw_default_display, host_display)
     if (
         raw_default_display
