@@ -6,9 +6,73 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      include_macos:
+        description: "Include macOS runner in matrix (enable for full 3-OS release check)"
+        required: false
+        default: true
+        type: boolean
 
 jobs:
+  select-matrix:
+    name: Resolve OS Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      os_list: ${{ steps.scope.outputs.os_list }}
+    steps:
+      - name: Checkout git history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 20
+
+      - name: Determine target OS runners
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          DISPATCH_MACOS: ${{ inputs.include_macos }}
+        run: |
+          include_macos="false"
+          reason="routine push/PR without macOS backend changes"
+
+          if [[ "$REF_NAME" == refs/tags/v* ]]; then
+            include_macos="true"
+            reason="release tag ($REF_NAME)"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" && "$DISPATCH_MACOS" != "false" ]]; then
+            include_macos="true"
+            reason="manual workflow_dispatch"
+          else
+            changed=""
+            if [[ "$EVENT_NAME" == "push" && -n "$PUSH_BEFORE" && "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              changed="$(git diff --name-only "$PUSH_BEFORE" HEAD || true)"
+            elif git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+              changed="$(git diff --name-only HEAD^1 HEAD || true)"
+            else
+              changed="$(git diff-tree --no-commit-id --name-only -r HEAD || true)"
+            fi
+
+            echo "Changed files:"
+            echo "$changed"
+
+            if echo "$changed" | grep -qE '^(jist_computer_use/backends/macos_quartz\.py|scripts/agent_desktop_macos\.sh|pyproject\.toml|requirements\.txt|tests/test_cross_platform_and_agents\.py)$'; then
+              include_macos="true"
+              reason="macOS backend or packaging files modified"
+            fi
+          fi
+
+          if [[ "$include_macos" == "true" ]]; then
+            os_json='["ubuntu-latest","windows-latest","macos-latest"]'
+          else
+            os_json='["ubuntu-latest","windows-latest"]'
+          fi
+
+          echo "Selected OS matrix: $os_json ($reason)"
+          echo "os_list=$os_json" >> "$GITHUB_OUTPUT"
+
   test-3-os:
+    needs: select-matrix
     name: ${{ matrix.os }} · Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
     env:
@@ -17,15 +81,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJson(needs.select-matrix.outputs.os_list) }}
         python-version: ["3.12"]
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
